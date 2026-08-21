@@ -98,6 +98,13 @@ per SM (`TANGOR_RAM_CUDA_WORKERS_PER_GPU`). `STARPU_NWORKER_PER_CUDA` is left
 at one worker per device by default because it is a host thread, not a CUDA
 stream. CPU-only execution uses the same graph without CUDA workers.
 
+### StarPU diagnostics
+
+Profiling is off by default. Build with `-DTANGOR_STARPU_PROFILE=ON` to enable
+worker/per-task reports and FxT tracing by default. This requires the `fxt`
+development package; environment variables still override the defaults, so
+reports can be redirected or disabled without rebuilding.
+
 The evaluator cannot inspect encrypted termination itself. For KVSP's bundled
 `fib(5)` input, a plaintext emulator establishes that 224 cycles are required.
 Decrypt the resulting packet to confirm `f0 = true` and `x10 = 5`:

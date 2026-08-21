@@ -627,6 +627,13 @@ void captureTask(std::shared_ptr<IyokanStarpuTask> task)
 void ensureStarpuRuntime()
 {
     std::call_once(starpuInitOnce, [] {
+#ifdef TANGOR_STARPU_PROFILE_DEFAULT
+        setenv("STARPU_PROFILING", "1", 0);
+        setenv("STARPU_WORKER_STATS", "1", 0);
+        setenv("STARPU_BUS_STATS", "1", 0);
+        setenv("STARPU_PROFILING_TASK", "1", 0);
+        setenv("STARPU_FXT_TRACE", "1", 0);
+#endif
         if (configuredCudaDevices > 0)
             // Gate and RAM work use event-driven cuFHEpp stream pools. Keep
             // only one StarPU CUDA worker per device for CUDA runtime setup:
