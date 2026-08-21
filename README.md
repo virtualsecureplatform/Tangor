@@ -45,13 +45,19 @@ frontend (including its submodules) by default; use
 `TANGOR_IYOKAN_COMPAT_SOURCE_DIR` and
 `TANGOR_IYOKAN_COMPAT_THIRDPARTY_DIR` for an offline source mirror.
 
-### GPU execution (recommended)
+### StarPU CPU/GPU execution
 
-The default KVSP GPU path uses Iyokan's native cuFHE frontend, built through
-Tangor's compatibility target. It keeps the ordinary gate graph and the
-GPU-compatible RAM/ROM work on the native multi-stream CUDA path, while the
-requested CPU worker pool performs the frontend work. This is the released
-high-performance configuration; pass `--enable-gpu` at runtime.
+Tangor schedules the KVSP gate dependency graph with StarPU. In CUDA mode,
+StarPU owns each gate's read/write dependency while an event-driven cuFHEpp
+stream pool evaluates the bootstrap and releases the dependent task only after
+the result is back on the host. This provides SM-scale CUDA concurrency without
+one host thread per CUDA stream. ROM/RAM cell refresh uses the same CUDA-pool
+model. The ROM/RAM FFT CMUX tree remains a TFHEpp CPU operation, matching
+Iyokan's proven path; `TANGOR_EXPERIMENTAL_CUDA_CMUX=1` is retained only for
+kernel-integration development. No TFHE parameters are changed for runtime
+compatibility. CPU and CUDA builds both use the split Fourier archive layout,
+so keys and encrypted ROM/RAM packets are portable across Tangor, Iyokan, and
+KVSP.
 
 Tangor accepts KVSP's Iyokan CMake cache variables, so KVSP can use Tangor as
 its source directory without renaming build flags:
@@ -81,6 +87,17 @@ two GPUs:
   --blueprint /path/to/kvsp/build/share/kvsp/alexandrite.toml -i fib.enc
 ```
 
+`--cpu` selects the physical StarPU CPU-worker budget, `--num-gpu` selects
+CUDA devices, and `--enable-gpu` enables the CUDA path. Tangor defaults to the
+physical CPU-core count for CPU-only execution and to all logical CPUs in CUDA
+mode, where those threads feed independent RAM/ROM preparation and launches.
+CUDA mode uses StarPU's `eager` scheduler by default; CPU-only mode uses
+`dmdas`. `STARPU_SCHED` remains an override. The CUDA pools default to two gate
+streams per SM (`TANGOR_GATE_CUDA_WORKERS_PER_GPU`) and one RAM-refresh stream
+per SM (`TANGOR_RAM_CUDA_WORKERS_PER_GPU`). `STARPU_NWORKER_PER_CUDA` is left
+at one worker per device by default because it is a host thread, not a CUDA
+stream. CPU-only execution uses the same graph without CUDA workers.
+
 The evaluator cannot inspect encrypted termination itself. For KVSP's bundled
 `fib(5)` input, a plaintext emulator establishes that 224 cycles are required.
 Decrypt the resulting packet to confirm `f0 = true` and `x10 = 5`:
@@ -89,23 +106,13 @@ Decrypt the resulting packet to confirm `f0 = true` and `x10 = 5`:
 /path/to/kvsp/build/bin/kvsp dec --cpu alexandrite -k secret.key -i result.enc
 ```
 
-On two A100 GPUs, the full 224-cycle Fibonacci workload was verified against
-Iyokan with byte-identical decrypted packets; Tangor completed in 221.02 s and
-Iyokan in 219.44 s in that sample.
-
-### Experimental StarPU gate offload
-
-`TANGOR_KVSP_STARPU_GATE_OFFLOAD=ON` enables the alternative StarPU codelet
-backend. It is disabled by default because the native cuFHE GPU path above is
-the faster complete KVSP implementation. This mode is useful for scheduler and
-codelet experiments; run it without `--enable-gpu` and configure StarPU worker
-counts explicitly, for example:
+StarPU gate scheduling is enabled by default. It can be stated explicitly for
+reproducible builds:
 
 ```sh
 cmake -S /path/to/Tangor -B build/starpu \
   -DIYOKAN_ENABLE_CUDA=ON -DTANGOR_KVSP_STARPU_GATE_OFFLOAD=ON
-STARPU_NCPU=1 STARPU_NCUDA=2 STARPU_NWORKER_PER_CUDA=32 STARPU_SCHED=eager \
-  build/starpu/bin/iyokan tfhe --cpu 64 ...
+build/starpu/bin/iyokan tfhe --enable-gpu --cpu 64 --num-gpu 2 ...
 ```
 
 To use a different cuFHEpp checkout:

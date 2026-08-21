@@ -6,6 +6,19 @@
 
 namespace Tangor {
 
+// Configure the StarPU runtime before the first gate is submitted. The CPU
+// count is the compute-worker budget; CUDA devices are enabled only when the
+// Tangor evaluator was built with cuFHEpp support.
+// `frontendWorkers` is the number of logical Iyokan graph workers.  It is
+// deliberately independent of the physical StarPU CPU-worker count: CUDA
+// tasks return after an asynchronous launch, so a deep logical queue is
+// required to keep the GPU busy without creating that many host threads.
+void configureIyokanStarpu(unsigned cpuWorkers, unsigned cudaDevices,
+                           unsigned frontendWorkers);
+unsigned iyokanStarpuFrontendWorkerCount();
+void prepareIyokanStarpu(const TFHEpp::EvalKey& evalKey);
+void shutdownIyokanStarpu();
+
 // The KVSP/Iyokan frontend represents every ordinary circuit wire as a
 // level-0 TLWE. Tangor's original experiment instead used level-1 wires, so
 // keep this API separate from the legacy codelets.
@@ -22,6 +35,7 @@ enum class IyokanBinaryGate {
     ORNOT,
     XOR,
     XNOR,
+    MUX,
 };
 
 // A non-blocking StarPU submission used by the KVSP task frontend.  The
@@ -49,6 +63,9 @@ private:
     friend void runIyokanStarpuMux(IyokanTLWE&, const IyokanTLWE&,
                                    const IyokanTLWE&, const IyokanTLWE&,
                                    const TFHEpp::EvalKey&);
+    friend void runIyokanStarpuRamGateBootstrap(IyokanTRLWE&,
+                                                const IyokanTLWE&,
+                                                const TFHEpp::EvalKey&);
 };
 
 // These delimit the synchronous Iyokan task body.  When active, ordinary
@@ -56,10 +73,14 @@ private:
 // scope the public gate API retains its synchronous behaviour.
 void beginIyokanStarpuCapture();
 std::shared_ptr<IyokanStarpuTask> endIyokanStarpuCapture();
+void synchronizeIyokanStarpuCapture();
 
 // Tell the persistent-handle registry that a CPU-only Iyokan task has
-// overwritten a level-0 value.
+// overwritten a value.
+void synchronizeIyokanTLWE(const IyokanTLWE& value);
 void markIyokanTLWEHostWrite(IyokanTLWE& value);
+void markIyokanTRLWEHostWrite(IyokanTRLWE& value);
+void markIyokanTRGSWFFTHostWrite(IyokanTRGSWFFT& value);
 
 #ifdef USE_CUFHEPP
 // cuFHEpp support for the level-0 gate representation used by Iyokan/KVSP.
@@ -76,6 +97,10 @@ void iyokanCufheppHomORNOT(void* buffers[], void* clArg);
 void iyokanCufheppHomXOR(void* buffers[], void* clArg);
 void iyokanCufheppHomXNOR(void* buffers[], void* clArg);
 void iyokanCufheppHomMUX(void* buffers[], void* clArg);
+void iyokanCufheppCMUXFFT(void* buffers[], void* clArg);
+void iyokanCufheppCMUXFFTInPlaceTrue(void* buffers[], void* clArg);
+void iyokanCufheppCMUXFFTInPlaceFalse(void* buffers[], void* clArg);
+void iyokanCufheppCMUXFFTBatch(void* buffers[], void* clArg);
 #endif
 
 void runIyokanStarpuBinaryGate(IyokanBinaryGate gate, IyokanTLWE& output,
@@ -99,5 +124,11 @@ void runIyokanStarpuMuxWoSE(IyokanTRLWE& output, const IyokanTLWE& select,
                             const IyokanTLWE& whenTrue,
                             const IyokanTLWE& whenFalse,
                             const TFHEpp::EvalKey& evalKey);
+// A RAM/ROM write refreshes every selected encrypted word through this
+// bootstrap.  GPU Tangor execution makes it CUDA-only; the CPU implementation
+// is retained solely for CPU-only evaluator runs.
+void runIyokanStarpuRamGateBootstrap(IyokanTRLWE& output,
+                                     const IyokanTLWE& input,
+                                     const TFHEpp::EvalKey& evalKey);
 
 }  // namespace Tangor

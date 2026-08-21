@@ -2,16 +2,29 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdlib>
+#include <deque>
+#include <limits>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
+#include <thread>
 #include <unordered_map>
+#include <vector>
 
 #include <starpu.h>
+
+#ifdef USE_CUFHEPP
+#include <cuda_runtime.h>
+#include <include/cufhe_gpu.cuh>
+#endif
 
 namespace Tangor {
 struct IyokanStarpuTask::State {
     std::atomic_bool finished{false};
+    std::atomic_int error{0};
     starpu_data_handle_t output{};
 };
 
@@ -23,11 +36,544 @@ const TFHEpp::EvalKey* currentEvalKey = nullptr;
 std::mutex backendMutex;
 std::once_flag starpuInitOnce;
 int starpuInitStatus = -1;
+bool starpuRunning = false;
+unsigned configuredCpuWorkers = 0;
+unsigned configuredCudaDevices = 0;
+unsigned configuredFrontendWorkers = 0;
+std::vector<int> cudaWorkerIds;
+std::atomic_uint nextCudaWorker{0};
 
 std::mutex persistentHandlesMutex;
 std::unordered_map<P::T*, starpu_data_handle_t> persistentHandles;
+std::unordered_map<void*, starpu_data_handle_t> persistentVariableHandles;
 thread_local bool captureActive = false;
 thread_local std::shared_ptr<IyokanStarpuTask> capturedTask;
+
+struct CMUXBatchArguments {
+    unsigned count;
+    struct Operation {
+        unsigned output;
+        unsigned select;
+        unsigned whenTrue;
+        unsigned whenFalse;
+    } operations[1];
+};
+
+struct PendingCMUX {
+    IyokanTRLWE* output;
+    const IyokanTRGSWFFT* select;
+    const IyokanTRLWE* whenTrue;
+    const IyokanTRLWE* whenFalse;
+};
+
+thread_local std::vector<PendingCMUX> pendingCMUX;
+bool cudaCMUXBatchingEnabled = false;
+bool cudaGatePoolEnabled = false;
+
+#ifdef USE_CUFHEPP
+// A RAM refresh uses a single large CUDA block.  Keeping only one stream per
+// StarPU CPU worker leaves most A100 SMs idle.  Iyokan's CUFHE network keeps
+// a large stream pool in flight and polls completions asynchronously.  Do the
+// same here: a single dispatcher owns the stream slots, rather than pinning an
+// OS thread in cudaStreamSynchronize() for every slot.  This preserves the
+// frontend dependency semantics without relying on StarPU's currently
+// incompatible variable-buffer CUDA coherency path.
+struct RamBootstrapJob {
+    IyokanTRLWE* output;
+    IyokanTLWE input;
+    std::shared_ptr<IyokanStarpuTask::State> state;
+};
+
+class RamBootstrapCudaPool {
+public:
+    std::shared_ptr<IyokanStarpuTask> submit(IyokanTRLWE& output,
+                                              const IyokanTLWE& input,
+                                              unsigned devices)
+    {
+        start(devices);
+        auto state = std::make_shared<IyokanStarpuTask::State>();
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            jobs_.push_back({&output, input, state});
+        }
+        ready_.notify_one();
+        return std::shared_ptr<IyokanStarpuTask>(
+            new IyokanStarpuTask(std::move(state)));
+    }
+
+    void shutdown()
+    {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (!dispatcher_.joinable()) return;
+            stopping_ = true;
+        }
+        ready_.notify_all();
+        dispatcher_.join();
+        slots_.clear();
+        jobs_.clear();
+        stopping_ = false;
+        devices_ = 0;
+    }
+
+private:
+    void start(unsigned devices)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (dispatcher_.joinable()) {
+            if (devices_ != devices)
+                throw std::runtime_error(
+                    "Tangor's CUDA RAM worker configuration changed at runtime");
+            return;
+        }
+
+        unsigned workers = 0;
+        for (unsigned device = 0; device < devices; ++device) {
+            cudaDeviceProp properties{};
+            if (cudaGetDeviceProperties(&properties, static_cast<int>(device)) !=
+                cudaSuccess)
+                throw std::runtime_error("Tangor could not inspect a CUDA device");
+            workers += static_cast<unsigned>(properties.multiProcessorCount);
+        }
+        // The SM count is a conservative default.  A bootstrap occupies one
+        // block, and the GPU can keep several such blocks resident per SM;
+        // expose a per-device queue-depth override for benchmark tuning and
+        // for machines where a deeper queue hides launch latency better.
+        if (const char* const configuredWorkers =
+                std::getenv("TANGOR_RAM_CUDA_WORKERS_PER_GPU");
+            configuredWorkers != nullptr && configuredWorkers[0] != '\0') {
+            char* end = nullptr;
+            const unsigned long parsed =
+                std::strtoul(configuredWorkers, &end, 10);
+            if (end == configuredWorkers || *end != '\0' || parsed == 0 ||
+                parsed > std::numeric_limits<unsigned>::max())
+                throw std::runtime_error(
+                    "TANGOR_RAM_CUDA_WORKERS_PER_GPU must be a positive integer");
+            workers = static_cast<unsigned>(parsed) * devices;
+        }
+        if (workers == 0)
+            throw std::runtime_error("Tangor found no CUDA SMs for RAM refresh");
+
+        devices_ = devices;
+        slots_.reserve(workers);
+        for (unsigned worker = 0; worker < workers; ++worker)
+            slots_.emplace_back(std::make_unique<Slot>(
+                static_cast<int>(worker % devices)));
+        dispatcher_ = std::thread([this] { run(); });
+    }
+
+    struct Slot {
+        explicit Slot(int cudaDevice) : device(cudaDevice), stream(cudaDevice)
+        {
+            cudaSetDevice(device);
+            stream.Create();
+            if (cudaEventCreateWithFlags(&completion, cudaEventDisableTiming) !=
+                cudaSuccess) {
+                stream.Destroy();
+                throw std::runtime_error(
+                    "Tangor could not create a CUDA RAM completion event");
+            }
+        }
+
+        ~Slot()
+        {
+            cudaSetDevice(device);
+            if (completion != nullptr)
+                cudaEventDestroy(completion);
+            stream.Destroy();
+        }
+
+        int device;
+        cufhe::Ctxt<TFHEpp::lvl0param> input;
+        cufhe::cuFHETRLWElvl1 output;
+        cufhe::Stream stream;
+        cudaEvent_t completion = nullptr;
+        std::optional<RamBootstrapJob> job;
+    };
+
+    void finish(Slot& slot, cudaError_t status)
+    {
+        auto job = std::move(*slot.job);
+        slot.job.reset();
+        if (status == cudaSuccess)
+            *job.output = slot.output.trlwehost;
+        else
+            job.state->error.store(static_cast<int>(status),
+                                   std::memory_order_release);
+        job.state->finished.store(true, std::memory_order_release);
+    }
+
+    bool completeFinished()
+    {
+        bool completed = false;
+        for (const auto& slotPtr : slots_) {
+            Slot& slot = *slotPtr;
+            if (!slot.job) continue;
+            cudaSetDevice(slot.device);
+            const cudaError_t status = cudaEventQuery(slot.completion);
+            if (status == cudaSuccess) {
+                finish(slot, status);
+                completed = true;
+            }
+            else if (status != cudaErrorNotReady) {
+                finish(slot, status);
+                completed = true;
+            }
+        }
+        return completed;
+    }
+
+    bool hasActiveJobs() const
+    {
+        return std::any_of(slots_.begin(), slots_.end(),
+                           [](const auto& slot) { return slot->job.has_value(); });
+    }
+
+    void launch(Slot& slot)
+    {
+        const RamBootstrapJob& job = *slot.job;
+        slot.input.tlwehost = job.input;
+        cufhe::GateBootstrappingTLWE2TRLWElvl01NTT(slot.output, slot.input,
+                                                   slot.stream);
+        cudaSetDevice(slot.device);
+        const cudaError_t status = cudaEventRecord(slot.completion, slot.stream.st());
+        if (status != cudaSuccess)
+            finish(slot, status);
+    }
+
+    void run()
+    {
+        for (;;) {
+            completeFinished();
+            std::vector<Slot*> launches;
+            {
+                std::unique_lock<std::mutex> lock(mutex_);
+                for (const auto& slotPtr : slots_) {
+                    if (jobs_.empty()) break;
+                    Slot& slot = *slotPtr;
+                    if (slot.job) continue;
+                    slot.job.emplace(std::move(jobs_.front()));
+                    jobs_.pop_front();
+                    launches.push_back(&slot);
+                }
+                if (stopping_ && jobs_.empty() && !hasActiveJobs())
+                    break;
+                if (launches.empty())
+                    ready_.wait_for(lock, std::chrono::microseconds(100));
+            }
+            for (Slot* slot : launches)
+                launch(*slot);
+        }
+    }
+
+    std::mutex mutex_;
+    std::condition_variable ready_;
+    std::deque<RamBootstrapJob> jobs_;
+    std::vector<std::unique_ptr<Slot>> slots_;
+    std::thread dispatcher_;
+    bool stopping_ = false;
+    unsigned devices_ = 0;
+};
+
+RamBootstrapCudaPool ramBootstrapCudaPool;
+
+// StarPU CUDA workers are host threads.  A gate bootstrap occupies one CUDA
+// block, so assigning one StarPU worker to every desired stream eventually
+// spends more time context-switching host threads than launching work.  This
+// pool is deliberately driven by one thread: StarPU still schedules the CPU
+// submission codelet and owns all data dependencies, while CUDA completion is
+// represented by a task end-dependency released from the event dispatcher.
+struct GateBootstrapJob {
+    IyokanBinaryGate gate;
+    IyokanTLWE* output;
+    const IyokanTLWE* first;
+    const IyokanTLWE* second;
+    const IyokanTLWE* third = nullptr;
+    starpu_task* task;
+    std::shared_ptr<IyokanStarpuTask::State> state;
+};
+
+struct GateBootstrapCompletion {
+    starpu_task* task;
+};
+
+void releaseGateBootstrapTask(void*[], void* argument)
+{
+    const auto* completion =
+        static_cast<const GateBootstrapCompletion*>(argument);
+    // StarPU's end-dependency bookkeeping is worker-local.  The external
+    // CUDA event dispatcher therefore submits this tiny CPU codelet instead
+    // of releasing the dependency directly from its polling thread.
+    starpu_task_end_dep_release(completion->task);
+}
+
+starpu_codelet gateBootstrapCompletionCodelet = [] {
+    starpu_codelet codelet{};
+    codelet.where = STARPU_CPU;
+    codelet.cpu_funcs[0] = releaseGateBootstrapTask;
+    codelet.cpu_funcs_name[0] = "IyokanCudaGatePoolCompletion";
+    codelet.nbuffers = 0;
+    return codelet;
+}();
+
+class GateBootstrapCudaPool {
+public:
+    void prepare(unsigned devices)
+    {
+        start(devices);
+    }
+
+    void enqueue(GateBootstrapJob job)
+    {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            jobs_.push_back(std::move(job));
+        }
+        ready_.notify_one();
+    }
+
+    void shutdown()
+    {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (!dispatcher_.joinable()) return;
+            stopping_ = true;
+        }
+        ready_.notify_all();
+        dispatcher_.join();
+        slots_.clear();
+        jobs_.clear();
+        stopping_ = false;
+        devices_ = 0;
+    }
+
+private:
+    void start(unsigned devices)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (dispatcher_.joinable()) {
+            if (devices_ != devices)
+                throw std::runtime_error(
+                    "Tangor's CUDA gate worker configuration changed at runtime");
+            return;
+        }
+
+        unsigned workers = 0;
+        for (unsigned device = 0; device < devices; ++device) {
+            cudaDeviceProp properties{};
+            if (cudaGetDeviceProperties(&properties, static_cast<int>(device)) !=
+                cudaSuccess)
+                throw std::runtime_error("Tangor could not inspect a CUDA device");
+            // The gate bootstrap consumes one CUDA block. Two queued blocks
+            // per SM hide launch/copy latency on A100 without Iyokan's
+            // 400-stream initialization cost; retain the environment override
+            // for architecture-specific tuning.
+            workers += 2u * static_cast<unsigned>(properties.multiProcessorCount);
+        }
+        if (const char* const configuredWorkers =
+                std::getenv("TANGOR_GATE_CUDA_WORKERS_PER_GPU");
+            configuredWorkers != nullptr && configuredWorkers[0] != '\0') {
+            char* end = nullptr;
+            const unsigned long parsed =
+                std::strtoul(configuredWorkers, &end, 10);
+            if (end == configuredWorkers || *end != '\0' || parsed == 0 ||
+                parsed > std::numeric_limits<unsigned>::max())
+                throw std::runtime_error(
+                    "TANGOR_GATE_CUDA_WORKERS_PER_GPU must be a positive integer");
+            workers = static_cast<unsigned>(parsed) * devices;
+        }
+        if (workers == 0)
+            throw std::runtime_error("Tangor found no CUDA SMs for gate evaluation");
+
+        devices_ = devices;
+        slots_.reserve(workers);
+        for (unsigned worker = 0; worker < workers; ++worker)
+            slots_.emplace_back(std::make_unique<Slot>(
+                static_cast<int>(worker % devices)));
+        dispatcher_ = std::thread([this] { run(); });
+    }
+
+    struct Slot {
+        explicit Slot(int cudaDevice)
+            : device(cudaDevice), output(), first(), second(), third(),
+              stream(cudaDevice)
+        {
+            cudaSetDevice(device);
+            stream.Create();
+            if (cudaEventCreateWithFlags(&completion, cudaEventDisableTiming) !=
+                cudaSuccess) {
+                stream.Destroy();
+                throw std::runtime_error(
+                    "Tangor could not create a CUDA gate completion event");
+            }
+        }
+
+        ~Slot()
+        {
+            cudaSetDevice(device);
+            if (completion != nullptr)
+                cudaEventDestroy(completion);
+            stream.Destroy();
+        }
+
+        int device;
+        cufhe::Ctxt<P> output;
+        cufhe::Ctxt<P> first;
+        cufhe::Ctxt<P> second;
+        cufhe::Ctxt<P> third;
+        cufhe::Stream stream;
+        cudaEvent_t completion = nullptr;
+        std::optional<GateBootstrapJob> job;
+    };
+
+    void finish(Slot& slot, cudaError_t status)
+    {
+        auto job = std::move(*slot.job);
+        slot.job.reset();
+        if (status == cudaSuccess)
+            *job.output = slot.output.tlwehost;
+        else
+            job.state->error.store(static_cast<int>(status),
+                                   std::memory_order_release);
+        // The StarPU task owns implicit W/R dependencies for this gate. Its
+        // CPU codelet has already submitted the CUDA work; hold termination
+        // until the D2H copy above makes the host output authoritative. The
+        // release must itself execute on a StarPU worker (not this dispatcher
+        // thread), so submit a zero-buffer completion codelet.
+        auto* completion = new GateBootstrapCompletion{job.task};
+        const int releaseStatus = starpu_task_insert(
+            &gateBootstrapCompletionCodelet, STARPU_CL_ARGS_NFREE, completion,
+            sizeof(*completion), 0);
+        if (releaseStatus != 0) {
+            delete completion;
+            job.state->error.store(releaseStatus, std::memory_order_release);
+        }
+    }
+
+    bool completeFinished()
+    {
+        bool completed = false;
+        for (const auto& slotPtr : slots_) {
+            Slot& slot = *slotPtr;
+            if (!slot.job) continue;
+            cudaSetDevice(slot.device);
+            const cudaError_t status = cudaEventQuery(slot.completion);
+            if (status == cudaSuccess || status != cudaErrorNotReady) {
+                finish(slot, status);
+                completed = true;
+            }
+        }
+        return completed;
+    }
+
+    bool hasActiveJobs() const
+    {
+        return std::any_of(slots_.begin(), slots_.end(),
+                           [](const auto& slot) { return slot->job.has_value(); });
+    }
+
+    void launch(Slot& slot)
+    {
+        const GateBootstrapJob& job = *slot.job;
+        slot.first.tlwehost = *job.first;
+        slot.second.tlwehost = *job.second;
+        cufhe::CtxtCopyH2D(slot.first, slot.stream);
+        cufhe::CtxtCopyH2D(slot.second, slot.stream);
+        if (job.third != nullptr) {
+            slot.third.tlwehost = *job.third;
+            cufhe::CtxtCopyH2D(slot.third, slot.stream);
+        }
+
+        auto* const output = slot.output.tlwedevices[slot.device];
+        const auto* const first = slot.first.tlwedevices[slot.device];
+        const auto* const second = slot.second.tlwedevices[slot.device];
+        const auto* const third = slot.third.tlwedevices[slot.device];
+        const auto stream = slot.stream.st();
+        using BrP = TFHEpp::lvl01param;
+        using IksP = TFHEpp::lvl10param;
+        switch (job.gate) {
+        case IyokanBinaryGate::AND:
+            cufhe::AndBootstrap<BrP, TFHEpp::lvl1param::μ, IksP>(
+                output, first, second, stream, slot.device);
+            break;
+        case IyokanBinaryGate::NAND:
+            cufhe::NandBootstrap<BrP, TFHEpp::lvl1param::μ, IksP>(
+                output, first, second, stream, slot.device);
+            break;
+        case IyokanBinaryGate::ANDNOT:
+            cufhe::AndYNBootstrap<BrP, TFHEpp::lvl1param::μ, IksP>(
+                output, first, second, stream, slot.device);
+            break;
+        case IyokanBinaryGate::OR:
+            cufhe::OrBootstrap<BrP, TFHEpp::lvl1param::μ, IksP>(
+                output, first, second, stream, slot.device);
+            break;
+        case IyokanBinaryGate::NOR:
+            cufhe::NorBootstrap<BrP, TFHEpp::lvl1param::μ, IksP>(
+                output, first, second, stream, slot.device);
+            break;
+        case IyokanBinaryGate::ORNOT:
+            cufhe::OrYNBootstrap<BrP, TFHEpp::lvl1param::μ, IksP>(
+                output, first, second, stream, slot.device);
+            break;
+        case IyokanBinaryGate::XOR:
+            cufhe::XorBootstrap<BrP, TFHEpp::lvl1param::μ, IksP>(
+                output, first, second, stream, slot.device);
+            break;
+        case IyokanBinaryGate::XNOR:
+            cufhe::XnorBootstrap<BrP, TFHEpp::lvl1param::μ, IksP>(
+                output, first, second, stream, slot.device);
+            break;
+        case IyokanBinaryGate::MUX:
+            cufhe::MuxBootstrap<BrP, TFHEpp::lvl1param::μ, IksP>(
+                output, first, second, third, stream, slot.device);
+            break;
+        }
+        cufhe::CtxtCopyD2H(slot.output, slot.stream);
+        cudaSetDevice(slot.device);
+        const cudaError_t status = cudaEventRecord(slot.completion, stream);
+        if (status != cudaSuccess)
+            finish(slot, status);
+    }
+
+    void run()
+    {
+        for (;;) {
+            completeFinished();
+            std::vector<Slot*> launches;
+            {
+                std::unique_lock<std::mutex> lock(mutex_);
+                for (const auto& slotPtr : slots_) {
+                    if (jobs_.empty()) break;
+                    Slot& slot = *slotPtr;
+                    if (slot.job) continue;
+                    slot.job.emplace(std::move(jobs_.front()));
+                    jobs_.pop_front();
+                    launches.push_back(&slot);
+                }
+                if (stopping_ && jobs_.empty() && !hasActiveJobs())
+                    break;
+                if (launches.empty())
+                    ready_.wait_for(lock, std::chrono::microseconds(100));
+            }
+            for (Slot* slot : launches)
+                launch(*slot);
+        }
+    }
+
+    std::mutex mutex_;
+    std::condition_variable ready_;
+    std::deque<GateBootstrapJob> jobs_;
+    std::vector<std::unique_ptr<Slot>> slots_;
+    std::thread dispatcher_;
+    bool stopping_ = false;
+    unsigned devices_ = 0;
+};
+
+GateBootstrapCudaPool gateBootstrapCudaPool;
+#endif
+
+void flushCapturedCMUXBatch();
 
 starpu_data_handle_t persistentHandleFor(IyokanTLWE& value)
 {
@@ -45,36 +591,62 @@ starpu_data_handle_t persistentHandleFor(IyokanTLWE& value)
     return handle;
 }
 
+starpu_data_handle_t persistentVariableHandleFor(void* value, size_t size)
+{
+    std::lock_guard<std::mutex> lock(persistentHandlesMutex);
+    const auto it = persistentVariableHandles.find(value);
+    if (it != persistentVariableHandles.end())
+        return it->second;
+
+    starpu_data_handle_t handle{};
+    starpu_variable_data_register(&handle, STARPU_MAIN_RAM,
+                                  reinterpret_cast<uintptr_t>(value), size);
+    persistentVariableHandles.emplace(value, handle);
+    return handle;
+}
+
 void taskCompleted(void* arg)
 {
-    auto* state = static_cast<IyokanStarpuTask::State*>(arg);
-    const int status = starpu_data_acquire_cb(
-        state->output, STARPU_R,
-        [](void* completedArg) {
-            auto* completed = static_cast<IyokanStarpuTask::State*>(completedArg);
-            starpu_data_release(completed->output);
-            completed->finished.store(true, std::memory_order_release);
-        },
-        state);
-    if (status != 0)
-        throw std::runtime_error("Tangor could not queue a StarPU host copy");
+    auto* stateRef =
+        static_cast<std::shared_ptr<IyokanStarpuTask::State>*>(arg);
+    (*stateRef)->finished.store(true, std::memory_order_release);
+    delete stateRef;
 }
 
 void captureTask(std::shared_ptr<IyokanStarpuTask> task)
 {
     if (!captureActive)
         return;
-    if (capturedTask)
-        throw std::runtime_error("Tangor captured more than one Iyokan gate");
+    // A frontend task may expand into multiple StarPU primitives (for
+    // example, a ROM/RAM CMUX tree). The last submitted task depends on all
+    // values that feed its output, so it is the completion token propagated
+    // back to Iyokan's ready queue.
     capturedTask = std::move(task);
 }
 
 void ensureStarpuRuntime()
 {
     std::call_once(starpuInitOnce, [] {
-        starpuInitStatus = starpu_init(nullptr);
-        if (starpuInitStatus == 0)
-            std::atexit([] { starpu_shutdown(); });
+        if (configuredCudaDevices > 0)
+            // Gate and RAM work use event-driven cuFHEpp stream pools. Keep
+            // only one StarPU CUDA worker per device for CUDA runtime setup:
+            // unlike a pool slot, every StarPU CUDA worker is an OS thread.
+            setenv("STARPU_NWORKER_PER_CUDA",
+                   cudaGatePoolEnabled ? "1" : "64", 0);
+
+        starpu_conf config{};
+        starpu_conf_init(&config);
+        if (configuredCpuWorkers > 0)
+            config.ncpus = static_cast<int>(configuredCpuWorkers);
+        config.ncuda = static_cast<int>(configuredCudaDevices);
+        if (std::getenv("STARPU_SCHED") == nullptr)
+            config.sched_policy_name = cudaGatePoolEnabled ? "eager" : "dmdas";
+
+        starpuInitStatus = starpu_init(&config);
+        if (starpuInitStatus == 0) {
+            starpuRunning = true;
+            std::atexit(shutdownIyokanStarpu);
+        }
     });
     if (starpuInitStatus != 0)
         throw std::runtime_error("Tangor could not initialize StarPU");
@@ -89,9 +661,27 @@ void ensureStarpu(const TFHEpp::EvalKey& evalKey)
     else if (currentEvalKey != &evalKey)
         throw std::runtime_error(
             "Tangor's KVSP StarPU backend cannot evaluate two keys in one process");
+    if (configuredCudaDevices != 0 && cudaWorkerIds.empty()) {
+        const int count = starpu_worker_get_count_by_type(STARPU_CUDA_WORKER);
+        if (count <= 0)
+            throw std::runtime_error("Tangor started without CUDA StarPU workers");
+        cudaWorkerIds.resize(static_cast<size_t>(count));
+        const unsigned found = starpu_worker_get_ids_by_type(
+            STARPU_CUDA_WORKER, cudaWorkerIds.data(), cudaWorkerIds.size());
+        cudaWorkerIds.resize(found);
+        if (cudaWorkerIds.empty())
+            throw std::runtime_error("Tangor could not enumerate CUDA workers");
+    }
 #ifdef USE_CUFHEPP
     initializeIyokanCufhepp(evalKey);
 #endif
+}
+
+int nextIyokanCudaWorker()
+{
+    if (cudaWorkerIds.empty()) return -1;
+    const unsigned index = nextCudaWorker.fetch_add(1, std::memory_order_relaxed);
+    return cudaWorkerIds[index % cudaWorkerIds.size()];
 }
 
 template <int caSign, int cbSign,
@@ -156,6 +746,50 @@ void cmuxFFTCodelet(void* buffers[], void*)
     TFHEpp::CMUXFFT<TFHEpp::lvl1param>(output, select, whenTrue, whenFalse);
 }
 
+void cmuxFFTInPlaceTrueCodelet(void* buffers[], void*)
+{
+    auto& output = *reinterpret_cast<IyokanTRLWE*>(
+        STARPU_VARIABLE_GET_PTR(buffers[0]));
+    const auto& select = *reinterpret_cast<const IyokanTRGSWFFT*>(
+        STARPU_VARIABLE_GET_PTR(buffers[1]));
+    const auto& whenFalse = *reinterpret_cast<const IyokanTRLWE*>(
+        STARPU_VARIABLE_GET_PTR(buffers[2]));
+    const IyokanTRLWE whenTrue = output;
+    TFHEpp::CMUXFFT<TFHEpp::lvl1param>(output, select, whenTrue, whenFalse);
+}
+
+void cmuxFFTInPlaceFalseCodelet(void* buffers[], void*)
+{
+    auto& output = *reinterpret_cast<IyokanTRLWE*>(
+        STARPU_VARIABLE_GET_PTR(buffers[0]));
+    const auto& select = *reinterpret_cast<const IyokanTRGSWFFT*>(
+        STARPU_VARIABLE_GET_PTR(buffers[1]));
+    const auto& whenTrue = *reinterpret_cast<const IyokanTRLWE*>(
+        STARPU_VARIABLE_GET_PTR(buffers[2]));
+    const IyokanTRLWE whenFalse = output;
+    TFHEpp::CMUXFFT<TFHEpp::lvl1param>(output, select, whenTrue, whenFalse);
+}
+
+void cmuxFFTBatchCodelet(void* buffers[], void* clArg)
+{
+    const auto& args = *static_cast<const CMUXBatchArguments*>(clArg);
+    for (unsigned i = 0; i < args.count; ++i) {
+        const auto& op = args.operations[i];
+        auto& output = *reinterpret_cast<IyokanTRLWE*>(
+            STARPU_VARIABLE_GET_PTR(buffers[op.output]));
+        const auto& select = *reinterpret_cast<const IyokanTRGSWFFT*>(
+            STARPU_VARIABLE_GET_PTR(buffers[op.select]));
+        // Preserve aliased branches just like the single-operation CPU
+        // codelets.  Batches contain only independent operations, but an
+        // individual RAM update may still use its accumulator in place.
+        const IyokanTRLWE whenTrue = *reinterpret_cast<const IyokanTRLWE*>(
+            STARPU_VARIABLE_GET_PTR(buffers[op.whenTrue]));
+        const IyokanTRLWE whenFalse = *reinterpret_cast<const IyokanTRLWE*>(
+            STARPU_VARIABLE_GET_PTR(buffers[op.whenFalse]));
+        TFHEpp::CMUXFFT<TFHEpp::lvl1param>(output, select, whenTrue, whenFalse);
+    }
+}
+
 void muxWoSECodelet(void* buffers[], void*)
 {
     auto& output = *reinterpret_cast<IyokanTRLWE*>(
@@ -170,6 +804,18 @@ void muxWoSECodelet(void* buffers[], void*)
                                              whenFalse, *currentEvalKey);
 }
 
+void ramGateBootstrapCodelet(void* buffers[], void*)
+{
+    auto& output = *reinterpret_cast<IyokanTRLWE*>(
+        STARPU_VARIABLE_GET_PTR(buffers[0]));
+    const auto& input = *reinterpret_cast<const IyokanTLWE*>(
+        STARPU_VECTOR_GET_PTR(buffers[1]));
+    TFHEpp::BlindRotate<TFHEpp::lvl01param>(
+        output, input,
+        currentEvalKey->getbkfft<TFHEpp::lvl01param>(),
+        TFHEpp::μpolygen<TFHEpp::lvl1param, TFHEpp::lvl1param::μ>());
+}
+
 template <class Function>
 starpu_codelet makeCodelet(Function function, const char* name,
                            std::initializer_list<enum starpu_data_access_mode> modes)
@@ -182,8 +828,31 @@ starpu_codelet makeCodelet(Function function, const char* name,
     size_t index = 0;
     for (const auto mode : modes)
         codelet.modes[index++] = mode;
+    auto* model = new starpu_perfmodel{};
+    model->type = STARPU_HISTORY_BASED;
+    model->symbol = name;
+    codelet.model = model;
     return codelet;
 }
+
+#ifdef USE_CUFHEPP
+void cudaGatePoolSubmissionCodelet(void*[], void* argument)
+{
+    // The job remains live in the CUDA dispatcher until its event signals;
+    // releasing the task end-dependency there is what exposes the output to
+    // StarPU's dependent tasks.
+    std::unique_ptr<GateBootstrapJob> job(
+        static_cast<GateBootstrapJob*>(argument));
+    gateBootstrapCudaPool.enqueue(std::move(*job));
+}
+
+starpu_codelet cudaGatePoolBinaryCodelet = makeCodelet(
+    cudaGatePoolSubmissionCodelet, "IyokanCudaGatePoolBinary",
+    {STARPU_W, STARPU_R, STARPU_R});
+starpu_codelet cudaGatePoolMuxCodelet = makeCodelet(
+    cudaGatePoolSubmissionCodelet, "IyokanCudaGatePoolMux",
+    {STARPU_W, STARPU_R, STARPU_R, STARPU_R});
+#endif
 
 #ifdef USE_CUFHEPP
 void addCudaImplementation(starpu_codelet& codelet,
@@ -193,6 +862,7 @@ void addCudaImplementation(starpu_codelet& codelet,
     codelet.cuda_funcs[0] = cudaFunction;
     codelet.cuda_flags[0] = STARPU_CUDA_ASYNC;
 }
+
 #endif
 
 #define TANGOR_BINARY_CODELET(name, caSign, cbSign, offset)                     \
@@ -243,8 +913,61 @@ IyokanMuxCudaCodeletInitializer iyokanMuxCudaCodeletInitializer;
 #endif
 starpu_codelet cmuxFFTStarpuCodelet = makeCodelet(
     cmuxFFTCodelet, "IyokanCMUXFFT", {STARPU_W, STARPU_R, STARPU_R, STARPU_R});
+starpu_codelet cmuxFFTInPlaceTrueStarpuCodelet = makeCodelet(
+    cmuxFFTInPlaceTrueCodelet, "IyokanCMUXFFTInPlaceTrue",
+    {STARPU_RW, STARPU_R, STARPU_R});
+starpu_codelet cmuxFFTInPlaceFalseStarpuCodelet = makeCodelet(
+    cmuxFFTInPlaceFalseCodelet, "IyokanCMUXFFTInPlaceFalse",
+    {STARPU_RW, STARPU_R, STARPU_R});
+starpu_codelet cmuxFFTBatchStarpuCodelet = [] {
+    starpu_codelet codelet{};
+    codelet.where = STARPU_CPU;
+    codelet.cpu_funcs[0] = cmuxFFTBatchCodelet;
+    codelet.cpu_funcs_name[0] = "IyokanCMUXFFTBatch";
+    codelet.nbuffers = STARPU_VARIABLE_NBUFFERS;
+    auto* model = new starpu_perfmodel{};
+    model->type = STARPU_HISTORY_BASED;
+    model->symbol = "IyokanCMUXFFTBatch";
+    codelet.model = model;
+    return codelet;
+}();
 starpu_codelet muxWoSEStarpuCodelet = makeCodelet(
     muxWoSECodelet, "IyokanMUXwoSE", {STARPU_W, STARPU_R, STARPU_R, STARPU_R});
+starpu_codelet ramGateBootstrapStarpuCodelet = makeCodelet(
+    ramGateBootstrapCodelet, "IyokanRAMGateBootstrap", {STARPU_W, STARPU_R});
+
+#ifdef USE_CUFHEPP
+struct IyokanRamCudaCodeletInitializer {
+    IyokanRamCudaCodeletInitializer()
+    {
+        const char* const enableCudaCmux =
+            std::getenv("TANGOR_EXPERIMENTAL_CUDA_CMUX");
+        if (enableCudaCmux == nullptr || enableCudaCmux[0] != '1' ||
+            enableCudaCmux[1] != '\0')
+            return;
+
+        addCudaImplementation(cmuxFFTStarpuCodelet, iyokanCufheppCMUXFFT);
+        addCudaImplementation(cmuxFFTInPlaceTrueStarpuCodelet,
+                              iyokanCufheppCMUXFFTInPlaceTrue);
+        addCudaImplementation(cmuxFFTInPlaceFalseStarpuCodelet,
+                              iyokanCufheppCMUXFFTInPlaceFalse);
+        // Keep batching independently switchable while validating the StarPU
+        // data interface.  The CUDA kernel is correct in cuFHEpp's direct
+        // regression, but a batch combines many variable handles and is the
+        // first place to look if an integration result diverges.
+        const char* const enableCudaCmuxBatch =
+            std::getenv("TANGOR_EXPERIMENTAL_CUDA_CMUX_BATCH");
+        if (enableCudaCmuxBatch != nullptr && enableCudaCmuxBatch[0] == '1' &&
+            enableCudaCmuxBatch[1] == '\0') {
+            addCudaImplementation(cmuxFFTBatchStarpuCodelet,
+                                  iyokanCufheppCMUXFFTBatch);
+            cudaCMUXBatchingEnabled = true;
+        }
+    }
+};
+
+IyokanRamCudaCodeletInitializer iyokanRamCudaCodeletInitializer;
+#endif
 
 starpu_codelet& codeletFor(IyokanBinaryGate gate)
 {
@@ -257,35 +980,10 @@ starpu_codelet& codeletFor(IyokanBinaryGate gate)
     case IyokanBinaryGate::ORNOT: return orNotCodelet;
     case IyokanBinaryGate::XOR: return xorCodelet;
     case IyokanBinaryGate::XNOR: return xnorCodelet;
+    case IyokanBinaryGate::MUX:
+        throw std::logic_error("MUX has a dedicated StarPU codelet");
     }
     throw std::logic_error("unknown Iyokan binary gate");
-}
-
-template <size_t Count>
-void submitAndWait(starpu_codelet& codelet, std::array<IyokanTLWE*, Count> values)
-{
-    std::array<starpu_data_handle_t, Count> handles{};
-    for (size_t i = 0; i < Count; ++i) {
-        starpu_vector_data_register(&handles[i], STARPU_MAIN_RAM,
-                                    reinterpret_cast<uintptr_t>(values[i]->data()),
-                                    values[i]->size(), sizeof(P::T));
-    }
-    int status = 0;
-    if constexpr (Count == 2)
-        status = starpu_task_insert(&codelet, STARPU_W, handles[0], STARPU_R,
-                                    handles[1], 0);
-    else if constexpr (Count == 3)
-        status = starpu_task_insert(&codelet, STARPU_W, handles[0], STARPU_R,
-                                    handles[1], STARPU_R, handles[2], 0);
-    else
-        status = starpu_task_insert(&codelet, STARPU_W, handles[0], STARPU_R,
-                                    handles[1], STARPU_R, handles[2], STARPU_R,
-                                    handles[3], 0);
-    if (status != 0)
-        throw std::runtime_error("Tangor could not submit a StarPU gate task");
-    starpu_task_wait_for_all();
-    for (auto handle : handles)
-        starpu_data_unregister(handle);
 }
 
 template <size_t Count>
@@ -298,48 +996,387 @@ std::shared_ptr<IyokanStarpuTask> submitAsync(
 
     auto state = std::make_shared<IyokanStarpuTask::State>();
     state->output = handles[0];
+    auto* callbackState =
+        new std::shared_ptr<IyokanStarpuTask::State>(state);
     int status = 0;
-    if constexpr (Count == 2)
-        status = starpu_task_insert(
-            &codelet, STARPU_W, handles[0], STARPU_R, handles[1],
-            STARPU_CALLBACK_WITH_ARG_NFREE, taskCompleted, state.get(), 0);
-    else if constexpr (Count == 3)
-        status = starpu_task_insert(
-            &codelet, STARPU_W, handles[0], STARPU_R, handles[1], STARPU_R,
-            handles[2], STARPU_CALLBACK_WITH_ARG_NFREE, taskCompleted,
-            state.get(), 0);
-    else
-        status = starpu_task_insert(
-            &codelet, STARPU_W, handles[0], STARPU_R, handles[1], STARPU_R,
-            handles[2], STARPU_R, handles[3], STARPU_CALLBACK_WITH_ARG_NFREE,
-            taskCompleted, state.get(), 0);
-    if (status != 0)
+    const int cudaWorker =
+        codelet.where == STARPU_CUDA ? nextIyokanCudaWorker() : -1;
+    if constexpr (Count == 2) {
+        if (cudaWorker >= 0)
+            status = starpu_task_insert(
+                &codelet, STARPU_W, handles[0], STARPU_R, handles[1],
+                STARPU_EXECUTE_ON_WORKER, cudaWorker,
+                STARPU_CALLBACK_WITH_ARG_NFREE, taskCompleted, callbackState, 0);
+        else
+            status = starpu_task_insert(
+                &codelet, STARPU_W, handles[0], STARPU_R, handles[1],
+                STARPU_CALLBACK_WITH_ARG_NFREE, taskCompleted, callbackState, 0);
+    }
+    else if constexpr (Count == 3) {
+        if (cudaWorker >= 0)
+            status = starpu_task_insert(
+                &codelet, STARPU_W, handles[0], STARPU_R, handles[1], STARPU_R,
+                handles[2], STARPU_EXECUTE_ON_WORKER, cudaWorker,
+                STARPU_CALLBACK_WITH_ARG_NFREE, taskCompleted, callbackState, 0);
+        else
+            status = starpu_task_insert(
+                &codelet, STARPU_W, handles[0], STARPU_R, handles[1], STARPU_R,
+                handles[2], STARPU_CALLBACK_WITH_ARG_NFREE, taskCompleted,
+                callbackState, 0);
+    }
+    else {
+        if (cudaWorker >= 0)
+            status = starpu_task_insert(
+                &codelet, STARPU_W, handles[0], STARPU_R, handles[1], STARPU_R,
+                handles[2], STARPU_R, handles[3], STARPU_EXECUTE_ON_WORKER,
+                cudaWorker, STARPU_CALLBACK_WITH_ARG_NFREE, taskCompleted,
+                callbackState, 0);
+        else
+            status = starpu_task_insert(
+                &codelet, STARPU_W, handles[0], STARPU_R, handles[1], STARPU_R,
+                handles[2], STARPU_R, handles[3], STARPU_CALLBACK_WITH_ARG_NFREE,
+                taskCompleted, callbackState, 0);
+    }
+    if (status != 0) {
+        delete callbackState;
         throw std::runtime_error("Tangor could not submit an asynchronous StarPU gate");
+    }
     return std::shared_ptr<IyokanStarpuTask>(
         new IyokanStarpuTask(std::move(state)));
 }
 
-void submitVariableAndWait(starpu_codelet& codelet,
-                           const std::array<void*, 4>& values,
-                           const std::array<size_t, 4>& sizes)
+#ifdef USE_CUFHEPP
+template <size_t Count>
+std::shared_ptr<IyokanStarpuTask> submitCudaGatePoolAsync(
+    IyokanBinaryGate gate, std::array<IyokanTLWE*, Count> values)
 {
-    std::array<starpu_data_handle_t, 4> handles{};
-    for (size_t i = 0; i < handles.size(); ++i) {
-        starpu_variable_data_register(&handles[i], STARPU_MAIN_RAM,
-                                      reinterpret_cast<uintptr_t>(values[i]),
-                                      sizes[i]);
+    static_assert(Count == 3 || Count == 4);
+    std::array<starpu_data_handle_t, Count> handles{};
+    for (size_t i = 0; i < Count; ++i)
+        handles[i] = persistentHandleFor(*values[i]);
+
+    gateBootstrapCudaPool.prepare(configuredCudaDevices);
+    auto state = std::make_shared<IyokanStarpuTask::State>();
+    state->output = handles[0];
+    auto* callbackState =
+        new std::shared_ptr<IyokanStarpuTask::State>(state);
+    auto* job = new GateBootstrapJob{
+        gate, values[0], values[1], values[2],
+        Count == 4 ? values[3] : nullptr, nullptr, state};
+
+    starpu_task* const task = starpu_task_create();
+    task->cl = Count == 3 ? &cudaGatePoolBinaryCodelet : &cudaGatePoolMuxCodelet;
+    for (size_t i = 0; i < Count; ++i)
+        task->handles[i] = handles[i];
+    task->cl_arg = job;
+    task->callback_func = taskCompleted;
+    task->callback_arg = callbackState;
+    job->task = task;
+    // The CPU codelet only enqueues work.  Keep StarPU's W/R dependency open
+    // until the CUDA dispatcher copies the result back and releases it.
+    starpu_task_end_dep_add(task, 1);
+    const int status = starpu_task_submit(task);
+    if (status != 0) {
+        delete callbackState;
+        delete job;
+        starpu_task_destroy(task);
+        throw std::runtime_error("Tangor could not submit a CUDA pool gate");
     }
-    const int status = starpu_task_insert(
-        &codelet, STARPU_W, handles[0], STARPU_R, handles[1], STARPU_R,
-        handles[2], STARPU_R, handles[3], 0);
-    if (status != 0)
+    return std::shared_ptr<IyokanStarpuTask>(
+        new IyokanStarpuTask(std::move(state)));
+}
+#endif
+
+template <size_t Count>
+std::shared_ptr<IyokanStarpuTask> submitVariableAsync(
+    starpu_codelet& codelet, const std::array<void*, Count>& values,
+    const std::array<size_t, Count>& sizes,
+    const std::array<enum starpu_data_access_mode, Count>& modes)
+{
+    std::array<starpu_data_handle_t, Count> handles{};
+    for (size_t i = 0; i < handles.size(); ++i) {
+        handles[i] = persistentVariableHandleFor(values[i], sizes[i]);
+    }
+
+    auto state = std::make_shared<IyokanStarpuTask::State>();
+    state->output = handles[0];
+    auto* callbackState =
+        new std::shared_ptr<IyokanStarpuTask::State>(state);
+    int status = 0;
+    const int cudaWorker =
+        codelet.where == STARPU_CUDA ? nextIyokanCudaWorker() : -1;
+    if constexpr (Count == 2) {
+        if (cudaWorker >= 0)
+            status = starpu_task_insert(
+                &codelet, modes[0], handles[0], modes[1], handles[1],
+                STARPU_EXECUTE_ON_WORKER, cudaWorker,
+                STARPU_CALLBACK_WITH_ARG_NFREE, taskCompleted, callbackState, 0);
+        else
+            status = starpu_task_insert(
+                &codelet, modes[0], handles[0], modes[1], handles[1],
+                STARPU_CALLBACK_WITH_ARG_NFREE, taskCompleted, callbackState, 0);
+    }
+    else if constexpr (Count == 3) {
+        if (cudaWorker >= 0)
+            status = starpu_task_insert(
+                &codelet, modes[0], handles[0], modes[1], handles[1], modes[2],
+                handles[2], STARPU_EXECUTE_ON_WORKER, cudaWorker,
+                STARPU_CALLBACK_WITH_ARG_NFREE, taskCompleted, callbackState, 0);
+        else
+            status = starpu_task_insert(
+                &codelet, modes[0], handles[0], modes[1], handles[1], modes[2],
+                handles[2], STARPU_CALLBACK_WITH_ARG_NFREE, taskCompleted,
+                callbackState, 0);
+    }
+    else {
+        if (cudaWorker >= 0)
+            status = starpu_task_insert(
+                &codelet, modes[0], handles[0], modes[1], handles[1], modes[2],
+                handles[2], modes[3], handles[3],
+                STARPU_EXECUTE_ON_WORKER, cudaWorker,
+                STARPU_CALLBACK_WITH_ARG_NFREE, taskCompleted, callbackState, 0);
+        else
+            status = starpu_task_insert(
+                &codelet, modes[0], handles[0], modes[1], handles[1], modes[2],
+                handles[2], modes[3], handles[3],
+                STARPU_CALLBACK_WITH_ARG_NFREE, taskCompleted, callbackState, 0);
+    }
+    if (status != 0) {
+        delete callbackState;
         throw std::runtime_error("Tangor could not submit a StarPU RAM task");
-    starpu_task_wait_for_all();
-    for (auto handle : handles)
-        starpu_data_unregister(handle);
+    }
+    return std::shared_ptr<IyokanStarpuTask>(
+        new IyokanStarpuTask(std::move(state)));
+}
+
+std::shared_ptr<IyokanStarpuTask> submitCMUXBatchAsync(
+    const std::vector<PendingCMUX>& operations)
+{
+    std::unordered_map<void*, unsigned> indices;
+    std::vector<starpu_data_descr> descriptors;
+    const auto indexFor = [&](void* value, size_t size,
+                              enum starpu_data_access_mode mode) {
+        const auto [it, inserted] = indices.emplace(value, indices.size());
+        if (inserted) {
+            descriptors.push_back({persistentVariableHandleFor(value, size), mode});
+        }
+        else if ((mode & STARPU_W) != 0 || (mode & STARPU_RW) != 0) {
+            descriptors[it->second].mode = STARPU_RW;
+        }
+        return it->second;
+    };
+
+    const size_t argumentSize = sizeof(CMUXBatchArguments) +
+        (operations.size() - 1) * sizeof(CMUXBatchArguments::Operation);
+    auto* args = static_cast<CMUXBatchArguments*>(std::malloc(argumentSize));
+    args->count = static_cast<unsigned>(operations.size());
+    for (unsigned i = 0; i < args->count; ++i) {
+        const auto& op = operations[i];
+        const bool aliasesOutput = op.output == op.whenTrue ||
+                                   op.output == op.whenFalse;
+        args->operations[i] = {
+            indexFor(op.output, sizeof(IyokanTRLWE),
+                     aliasesOutput ? STARPU_RW : STARPU_W),
+            indexFor(const_cast<IyokanTRGSWFFT*>(op.select),
+                     sizeof(IyokanTRGSWFFT), STARPU_R),
+            indexFor(const_cast<IyokanTRLWE*>(op.whenTrue), sizeof(IyokanTRLWE),
+                     STARPU_R),
+            indexFor(const_cast<IyokanTRLWE*>(op.whenFalse), sizeof(IyokanTRLWE),
+                     STARPU_R)};
+    }
+
+    auto state = std::make_shared<IyokanStarpuTask::State>();
+    state->output = descriptors[args->operations[args->count - 1].output].handle;
+    auto* callbackState = new std::shared_ptr<IyokanStarpuTask::State>(state);
+    const int status = starpu_task_insert(
+        &cmuxFFTBatchStarpuCodelet, STARPU_DATA_MODE_ARRAY, descriptors.data(),
+        static_cast<int>(descriptors.size()), STARPU_CL_ARGS_NFREE, args,
+        argumentSize, STARPU_CALLBACK_WITH_ARG_NFREE, taskCompleted,
+        callbackState, 0);
+    if (status != 0) {
+        std::free(args);
+        delete callbackState;
+        throw std::runtime_error("Tangor could not submit a batched StarPU CMUX task");
+    }
+    return std::shared_ptr<IyokanStarpuTask>(
+        new IyokanStarpuTask(std::move(state)));
+}
+
+bool hasCMUXDependency(const PendingCMUX& left, const PendingCMUX& right)
+{
+    const std::array<const void*, 4> leftInputs{
+        left.output, left.select, left.whenTrue, left.whenFalse};
+    const std::array<const void*, 4> rightInputs{
+        right.output, right.select, right.whenTrue, right.whenFalse};
+    const auto contains = [](const auto& values, const void* value) {
+        return std::find(values.begin(), values.end(), value) != values.end();
+    };
+    return contains(leftInputs, right.output) ||
+           contains(rightInputs, left.output);
+}
+
+void flushCapturedCMUXBatch()
+{
+    if (pendingCMUX.empty()) return;
+    captureTask(submitCMUXBatchAsync(pendingCMUX));
+    pendingCMUX.clear();
+}
+
+std::shared_ptr<IyokanStarpuTask> submitMuxWoSEAsync(
+    IyokanTRLWE& output, const IyokanTLWE& select,
+    const IyokanTLWE& whenTrue, const IyokanTLWE& whenFalse)
+{
+    const starpu_data_handle_t outputHandle =
+        persistentVariableHandleFor(&output, sizeof(output));
+    const std::array<starpu_data_handle_t, 3> inputHandles{
+        persistentHandleFor(const_cast<IyokanTLWE&>(select)),
+        persistentHandleFor(const_cast<IyokanTLWE&>(whenTrue)),
+        persistentHandleFor(const_cast<IyokanTLWE&>(whenFalse))};
+
+    auto state = std::make_shared<IyokanStarpuTask::State>();
+    state->output = outputHandle;
+    auto* callbackState =
+        new std::shared_ptr<IyokanStarpuTask::State>(state);
+    const int status = starpu_task_insert(
+        &muxWoSEStarpuCodelet, STARPU_W, outputHandle, STARPU_R,
+        inputHandles[0], STARPU_R, inputHandles[1], STARPU_R, inputHandles[2],
+        STARPU_CALLBACK_WITH_ARG_NFREE, taskCompleted, callbackState, 0);
+    if (status != 0) {
+        delete callbackState;
+        throw std::runtime_error("Tangor could not submit a StarPU RAM MUX task");
+    }
+    return std::shared_ptr<IyokanStarpuTask>(
+        new IyokanStarpuTask(std::move(state)));
+}
+
+std::shared_ptr<IyokanStarpuTask> submitRamGateBootstrapAsync(
+    IyokanTRLWE& output, const IyokanTLWE& input)
+{
+#ifdef USE_CUFHEPP
+    if (configuredCudaDevices != 0)
+        return ramBootstrapCudaPool.submit(output, input, configuredCudaDevices);
+#endif
+    return submitVariableAsync<2>(
+        ramGateBootstrapStarpuCodelet,
+        {&output, const_cast<IyokanTLWE*>(&input)},
+        {sizeof(IyokanTRLWE), sizeof(IyokanTLWE)}, {STARPU_W, STARPU_R});
+}
+
+void waitForTask(const std::shared_ptr<IyokanStarpuTask>& task)
+{
+    while (!task->isFinished())
+        std::this_thread::yield();
+    task->synchronizeOutput();
+}
+
+void markVariableHostWrite(void* value)
+{
+    starpu_data_handle_t handle{};
+    {
+        std::lock_guard<std::mutex> lock(persistentHandlesMutex);
+        const auto it = persistentVariableHandles.find(value);
+        if (it == persistentVariableHandles.end())
+            return;
+        handle = it->second;
+    }
+    if (starpu_data_acquire(handle, STARPU_W) != 0)
+        throw std::runtime_error("Tangor could not mark a CPU variable write");
+    starpu_data_release(handle);
 }
 
 }  // namespace
+
+void configureIyokanStarpu(unsigned cpuWorkers, unsigned cudaDevices,
+                           unsigned frontendWorkers)
+{
+    std::lock_guard<std::mutex> lock(backendMutex);
+    if (starpuRunning || starpuInitStatus != -1)
+        throw std::runtime_error(
+            "Tangor's StarPU worker configuration is already active");
+    configuredCpuWorkers = cpuWorkers;
+    configuredCudaDevices = cudaDevices;
+    configuredFrontendWorkers = std::max(cpuWorkers, frontendWorkers);
+#ifdef USE_CUFHEPP
+    // A CUDA-capable StarPU codelet otherwise has both CPU and CUDA
+    // implementations available.  Before its history model is calibrated,
+    // dmdas frequently selects the much slower CPU bootstrap implementation.
+    // GPU mode is an explicit request, so make the placement deterministic for
+    // the level-0 gate operations whose CUDA implementations are verified.
+    const unsigned where = cudaDevices == 0 ? STARPU_CPU : STARPU_CUDA;
+    for (starpu_codelet* codelet : {&andCodelet, &nandCodelet, &andNotCodelet,
+                                    &orCodelet, &norCodelet, &orNotCodelet,
+                                    &xorCodelet, &xnorCodelet,
+                                    &muxStarpuCodelet})
+        codelet->where = where;
+    // CUDA gate work is the default in GPU mode.  Set this variable to 0
+    // only for regression comparison with the legacy StarPU CUDA-codelet
+    // path; an explicit 1 is accepted for compatibility with early tests.
+    const char* const useCudaGatePool = std::getenv("TANGOR_CUDA_GATE_POOL");
+    cudaGatePoolEnabled = cudaDevices != 0 &&
+                          !(useCudaGatePool != nullptr &&
+                            useCudaGatePool[0] == '0' &&
+                            useCudaGatePool[1] == '\0');
+    // CUDA CMUX remains opt-in until the complete RAM/ROM integration is
+    // validated. When requested, make its placement deterministic as well;
+    // a mixed CPU/CUDA batch would obscure coherency failures.
+    const char* const forceCudaCmux =
+        std::getenv("TANGOR_EXPERIMENTAL_CUDA_CMUX");
+    if (cudaDevices != 0 && forceCudaCmux != nullptr &&
+        forceCudaCmux[0] == '1' && forceCudaCmux[1] == '\0') {
+        for (starpu_codelet* codelet : {&cmuxFFTStarpuCodelet,
+                                        &cmuxFFTInPlaceTrueStarpuCodelet,
+                                        &cmuxFFTInPlaceFalseStarpuCodelet})
+            codelet->where = STARPU_CUDA;
+        if (cudaCMUXBatchingEnabled)
+            cmuxFFTBatchStarpuCodelet.where = STARPU_CUDA;
+    }
+#endif
+    // The codelet is scheduled by StarPU's CPU workers, but when CUDA devices
+    // are configured it launches Iyokan's CUDA RAM bootstrap on a private
+    // cuFHEpp stream. This avoids StarPU variable-buffer CUDA coherency for
+    // a terminal RAM word while keeping the cryptographic operation on CUDA.
+    ramGateBootstrapStarpuCodelet.where = STARPU_CPU;
+}
+
+unsigned iyokanStarpuFrontendWorkerCount()
+{
+    std::lock_guard<std::mutex> lock(backendMutex);
+    return configuredFrontendWorkers == 0 ? configuredCpuWorkers
+                                          : configuredFrontendWorkers;
+}
+
+void prepareIyokanStarpu(const TFHEpp::EvalKey& evalKey)
+{
+    ensureStarpu(evalKey);
+}
+
+void shutdownIyokanStarpu()
+{
+    std::lock_guard<std::mutex> backendLock(backendMutex);
+    if (!starpuRunning)
+        return;
+
+#ifdef USE_CUFHEPP
+    ramBootstrapCudaPool.shutdown();
+    gateBootstrapCudaPool.shutdown();
+#endif
+    starpu_task_wait_for_all();
+    {
+        std::lock_guard<std::mutex> handlesLock(persistentHandlesMutex);
+        for (const auto& [_, handle] : persistentHandles)
+            starpu_data_unregister_no_coherency(handle);
+        for (const auto& [_, handle] : persistentVariableHandles)
+            starpu_data_unregister_no_coherency(handle);
+        persistentHandles.clear();
+        persistentVariableHandles.clear();
+    }
+#ifdef USE_CUFHEPP
+    cleanupIyokanCufhepp();
+#endif
+    currentEvalKey = nullptr;
+    starpu_shutdown();
+    starpuRunning = false;
+}
 
 IyokanStarpuTask::IyokanStarpuTask(std::shared_ptr<State> state)
     : state_(std::move(state))
@@ -353,14 +1390,33 @@ bool IyokanStarpuTask::isFinished() const
 
 void IyokanStarpuTask::synchronizeOutput() const
 {
-    // Completion is published only after taskCompleted's asynchronous host
-    // acquisition has made this value coherent in main memory.
+    int error = state_->error.load(std::memory_order_acquire);
+    // Experimental profiling switch. It is deliberately opt-in while the
+    // scheduler learns which frontend consumers need an explicit host copy.
+    const char* const deferHostSync = std::getenv("TANGOR_DEFER_CUDA_HOST_SYNC");
+    if (error == 0 && state_->output != nullptr && deferHostSync != nullptr &&
+        deferHostSync[0] == '1' && deferHostSync[1] == '\0')
+        return;
+    // CUDA RAM refresh jobs own their host output directly and deliberately
+    // have no StarPU data handle. Their worker publishes finished only after
+    // the D2H copy has completed.
+    if (error == 0 && state_->output != nullptr) {
+        error = starpu_data_acquire(state_->output, STARPU_R);
+        if (error == 0)
+            starpu_data_release(state_->output);
+        else
+            state_->error.store(error, std::memory_order_release);
+    }
+    if (error != 0)
+        throw std::runtime_error("Tangor could not synchronize a StarPU output");
 }
 
 void beginIyokanStarpuCapture()
 {
     if (captureActive)
         throw std::runtime_error("Tangor nested an Iyokan StarPU capture");
+    if (!pendingCMUX.empty())
+        throw std::runtime_error("Tangor retained a CMUX batch across captures");
     captureActive = true;
     capturedTask.reset();
 }
@@ -369,8 +1425,34 @@ std::shared_ptr<IyokanStarpuTask> endIyokanStarpuCapture()
 {
     if (!captureActive)
         throw std::runtime_error("Tangor ended an inactive Iyokan StarPU capture");
+    flushCapturedCMUXBatch();
     captureActive = false;
     return std::move(capturedTask);
+}
+
+void synchronizeIyokanStarpuCapture()
+{
+    if (!captureActive)
+        throw std::runtime_error(
+            "Tangor synchronized an inactive Iyokan StarPU capture");
+    flushCapturedCMUXBatch();
+    if (capturedTask)
+        waitForTask(capturedTask);
+}
+
+void synchronizeIyokanTLWE(const IyokanTLWE& value)
+{
+    starpu_data_handle_t handle{};
+    {
+        std::lock_guard<std::mutex> lock(persistentHandlesMutex);
+        const auto it = persistentHandles.find(
+            const_cast<IyokanTLWE&>(value).data());
+        if (it == persistentHandles.end()) return;
+        handle = it->second;
+    }
+    if (starpu_data_acquire(handle, STARPU_R) != 0)
+        throw std::runtime_error("Tangor could not synchronize a CPU TLWE read");
+    starpu_data_release(handle);
 }
 
 void markIyokanTLWEHostWrite(IyokanTLWE& value)
@@ -388,27 +1470,45 @@ void markIyokanTLWEHostWrite(IyokanTLWE& value)
     starpu_data_release(handle);
 }
 
+void markIyokanTRLWEHostWrite(IyokanTRLWE& value)
+{
+    markVariableHostWrite(&value);
+}
+
+void markIyokanTRGSWFFTHostWrite(IyokanTRGSWFFT& value)
+{
+    markVariableHostWrite(&value);
+}
+
 void runIyokanStarpuBinaryGate(IyokanBinaryGate gate, IyokanTLWE& output,
                                const IyokanTLWE& left, const IyokanTLWE& right,
                                const TFHEpp::EvalKey& evalKey)
 {
+    if (captureActive) flushCapturedCMUXBatch();
     ensureStarpu(evalKey);
+    const auto task = [&] {
+#ifdef USE_CUFHEPP
+        if (cudaGatePoolEnabled)
+            return submitCudaGatePoolAsync(
+                gate, std::array{&output, const_cast<IyokanTLWE*>(&left),
+                                 const_cast<IyokanTLWE*>(&right)});
+#endif
+        return submitAsync(codeletFor(gate),
+                           std::array{&output, const_cast<IyokanTLWE*>(&left),
+                                      const_cast<IyokanTLWE*>(&right)});
+    };
     if (captureActive) {
-        captureTask(submitAsync(codeletFor(gate),
-                                std::array{&output,
-                                           const_cast<IyokanTLWE*>(&left),
-                                           const_cast<IyokanTLWE*>(&right)}));
+        captureTask(task());
         return;
     }
-    submitAndWait(codeletFor(gate),
-                  std::array{&output, const_cast<IyokanTLWE*>(&left),
-                             const_cast<IyokanTLWE*>(&right)});
+    waitForTask(task());
 }
 
 void runIyokanStarpuNot(IyokanTLWE& output, const IyokanTLWE& input)
 {
     // NOT is linear and does not need an evaluation key, but it still uses the
     // same StarPU lifetime as the bootstrapped gates.
+    if (captureActive) flushCapturedCMUXBatch();
     ensureStarpuRuntime();
     if (captureActive) {
         captureTask(submitAsync(notStarpuCodelet,
@@ -416,8 +1516,9 @@ void runIyokanStarpuNot(IyokanTLWE& output, const IyokanTLWE& input)
                                            const_cast<IyokanTLWE*>(&input)}));
         return;
     }
-    submitAndWait(notStarpuCodelet,
-                  std::array{&output, const_cast<IyokanTLWE*>(&input)});
+    waitForTask(submitAsync(
+        notStarpuCodelet,
+        std::array{&output, const_cast<IyokanTLWE*>(&input)}));
 }
 
 void runIyokanStarpuMux(IyokanTLWE& output, const IyokanTLWE& select,
@@ -425,19 +1526,28 @@ void runIyokanStarpuMux(IyokanTLWE& output, const IyokanTLWE& select,
                         const IyokanTLWE& whenFalse,
                         const TFHEpp::EvalKey& evalKey)
 {
+    if (captureActive) flushCapturedCMUXBatch();
     ensureStarpu(evalKey);
-    if (captureActive) {
-        captureTask(submitAsync(
+    const auto task = [&] {
+#ifdef USE_CUFHEPP
+        if (cudaGatePoolEnabled)
+            return submitCudaGatePoolAsync(
+                IyokanBinaryGate::MUX,
+                std::array{&output, const_cast<IyokanTLWE*>(&select),
+                           const_cast<IyokanTLWE*>(&whenTrue),
+                           const_cast<IyokanTLWE*>(&whenFalse)});
+#endif
+        return submitAsync(
             muxStarpuCodelet,
             std::array{&output, const_cast<IyokanTLWE*>(&select),
                        const_cast<IyokanTLWE*>(&whenTrue),
-                       const_cast<IyokanTLWE*>(&whenFalse)}));
+                       const_cast<IyokanTLWE*>(&whenFalse)});
+    };
+    if (captureActive) {
+        captureTask(task());
         return;
     }
-    submitAndWait(muxStarpuCodelet,
-                  std::array{&output, const_cast<IyokanTLWE*>(&select),
-                             const_cast<IyokanTLWE*>(&whenTrue),
-                             const_cast<IyokanTLWE*>(&whenFalse)});
+    waitForTask(task());
 }
 
 void runIyokanStarpuCMUXFFT(IyokanTRLWE& output,
@@ -445,24 +1555,66 @@ void runIyokanStarpuCMUXFFT(IyokanTRLWE& output,
                             const IyokanTRLWE& whenTrue,
                             const IyokanTRLWE& whenFalse)
 {
-    // The RAM selector updates its accumulator in place.  Registering that
-    // same object as both the write buffer and a separate read buffer creates
-    // two StarPU handles for one allocation, which is invalid and can crash
-    // during RAM evaluation.  Keep this CPU-only selector operation local in
-    // the aliased case; it has no CUDA implementation yet in any event.
-    if (&output == &whenTrue || &output == &whenFalse) {
-        TFHEpp::CMUXFFT<TFHEpp::lvl1param>(output, select, whenTrue,
-                                           whenFalse);
+    // Iyokan evaluates the RAM/ROM external-product tree on CPU while CUDA
+    // handles the costly per-cell bootstrap.  Sending each small CMUX through
+    // a StarPU CPU task adds scheduling and persistent-handle overhead without
+    // adding parallelism: the enclosing Iyokan AsyncThread already runs many
+    // independent CMUX chains. Preserve branch aliases exactly as the CPU
+    // codelets do, then notify StarPU only that the host value changed.
+    if (!cudaCMUXBatchingEnabled) {
+        const IyokanTRLWE trueCopy = whenTrue;
+        const IyokanTRLWE falseCopy = whenFalse;
+        TFHEpp::CMUXFFT<TFHEpp::lvl1param>(output, select, trueCopy,
+                                           falseCopy);
+        markIyokanTRLWEHostWrite(output);
         return;
     }
+
     ensureStarpuRuntime();
-    submitVariableAndWait(
-        cmuxFFTStarpuCodelet,
-        {&output, const_cast<IyokanTRGSWFFT*>(&select),
-         const_cast<IyokanTRLWE*>(&whenTrue),
-         const_cast<IyokanTRLWE*>(&whenFalse)},
-        {sizeof(IyokanTRLWE), sizeof(IyokanTRGSWFFT), sizeof(IyokanTRLWE),
-         sizeof(IyokanTRLWE)});
+    if (captureActive && cudaCMUXBatchingEnabled) {
+        const PendingCMUX current{&output, &select, &whenTrue, &whenFalse};
+        const bool dependsOnBatch = std::any_of(
+            pendingCMUX.begin(), pendingCMUX.end(),
+            [&](const PendingCMUX& pending) {
+                return hasCMUXDependency(pending, current);
+            });
+        constexpr size_t maximumBatchSize = 64;
+        if (dependsOnBatch || pendingCMUX.size() == maximumBatchSize)
+            flushCapturedCMUXBatch();
+        pendingCMUX.push_back(current);
+        return;
+    }
+    std::shared_ptr<IyokanStarpuTask> task;
+    if (&output == &whenTrue) {
+        task = submitVariableAsync<3>(
+            cmuxFFTInPlaceTrueStarpuCodelet,
+            {&output, const_cast<IyokanTRGSWFFT*>(&select),
+             const_cast<IyokanTRLWE*>(&whenFalse)},
+            {sizeof(IyokanTRLWE), sizeof(IyokanTRGSWFFT), sizeof(IyokanTRLWE)},
+            {STARPU_RW, STARPU_R, STARPU_R});
+    }
+    else if (&output == &whenFalse) {
+        task = submitVariableAsync<3>(
+            cmuxFFTInPlaceFalseStarpuCodelet,
+            {&output, const_cast<IyokanTRGSWFFT*>(&select),
+             const_cast<IyokanTRLWE*>(&whenTrue)},
+            {sizeof(IyokanTRLWE), sizeof(IyokanTRGSWFFT), sizeof(IyokanTRLWE)},
+            {STARPU_RW, STARPU_R, STARPU_R});
+    }
+    else {
+        task = submitVariableAsync<4>(
+            cmuxFFTStarpuCodelet,
+            {&output, const_cast<IyokanTRGSWFFT*>(&select),
+             const_cast<IyokanTRLWE*>(&whenTrue),
+             const_cast<IyokanTRLWE*>(&whenFalse)},
+            {sizeof(IyokanTRLWE), sizeof(IyokanTRGSWFFT), sizeof(IyokanTRLWE),
+             sizeof(IyokanTRLWE)},
+            {STARPU_W, STARPU_R, STARPU_R, STARPU_R});
+    }
+    if (captureActive)
+        captureTask(task);
+    else
+        waitForTask(task);
 }
 
 void runIyokanStarpuMuxWoSE(IyokanTRLWE& output, const IyokanTLWE& select,
@@ -470,26 +1622,31 @@ void runIyokanStarpuMuxWoSE(IyokanTRLWE& output, const IyokanTLWE& select,
                             const IyokanTLWE& whenFalse,
                             const TFHEpp::EvalKey& evalKey)
 {
+    if (captureActive) flushCapturedCMUXBatch();
     ensureStarpu(evalKey);
-    std::array<starpu_data_handle_t, 4> handles{};
-    starpu_variable_data_register(&handles[0], STARPU_MAIN_RAM,
-                                  reinterpret_cast<uintptr_t>(&output),
-                                  sizeof(output));
-    const std::array<const IyokanTLWE*, 3> inputs{&select, &whenTrue,
-                                                   &whenFalse};
-    for (size_t index = 0; index < inputs.size(); ++index) {
-        starpu_variable_data_register(&handles[index + 1], STARPU_MAIN_RAM,
-                                      reinterpret_cast<uintptr_t>(inputs[index]),
-                                      sizeof(IyokanTLWE));
-    }
-    const int status = starpu_task_insert(
-        &muxWoSEStarpuCodelet, STARPU_W, handles[0], STARPU_R, handles[1],
-        STARPU_R, handles[2], STARPU_R, handles[3], 0);
-    if (status != 0)
-        throw std::runtime_error("Tangor could not submit a StarPU RAM task");
-    starpu_task_wait_for_all();
-    for (auto handle : handles)
-        starpu_data_unregister(handle);
+    auto task = submitMuxWoSEAsync(output, select, whenTrue, whenFalse);
+    if (captureActive)
+        captureTask(task);
+    else
+        waitForTask(task);
 }
+
+void runIyokanStarpuRamGateBootstrap(IyokanTRLWE& output,
+                                     const IyokanTLWE& input,
+                                     const TFHEpp::EvalKey& evalKey)
+{
+    if (captureActive) flushCapturedCMUXBatch();
+    ensureStarpu(evalKey);
+    const auto task = submitRamGateBootstrapAsync(output, input);
+    // The network task's dummy output has no data handle for the refreshed
+    // RAM word.  Preserve its actual CUDA completion token in the enclosing
+    // capture, so TaskAsync::hasFinished() waits before the next cycle can
+    // consume that RAM word.
+    if (captureActive)
+        captureTask(task);
+    else
+        waitForTask(task);
+}
+
 
 }  // namespace Tangor
