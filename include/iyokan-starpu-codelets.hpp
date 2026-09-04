@@ -1,6 +1,8 @@
 #pragma once
 
 #include <memory>
+#include <cstdint>
+#include <vector>
 
 #include <tfhe++.hpp>
 
@@ -16,6 +18,21 @@ namespace Tangor {
 void configureIyokanStarpu(unsigned cpuWorkers, unsigned cudaDevices,
                            unsigned frontendWorkers);
 unsigned iyokanStarpuFrontendWorkerCount();
+bool iyokanStarpuUsesCuda();
+enum class IyokanProfileKind {
+    CpuCmuxChain,
+    MuxWoSE,
+    SampleExtractIdentityKeySwitch,
+    CircuitBootstrap,
+    CudaGateQueue,
+    CudaGateService,
+    CudaRamQueue,
+    CudaRamService,
+};
+bool iyokanRuntimeProfileEnabled();
+void recordIyokanRuntimeProfile(IyokanProfileKind kind,
+                                std::uint64_t elapsedNanoseconds,
+                                std::uint64_t operations = 1);
 void prepareIyokanStarpu(const TFHEpp::EvalKey& evalKey);
 void shutdownIyokanStarpu();
 
@@ -130,5 +147,9 @@ void runIyokanStarpuMuxWoSE(IyokanTRLWE& output, const IyokanTLWE& select,
 void runIyokanStarpuRamGateBootstrap(IyokanTRLWE& output,
                                      const IyokanTLWE& input,
                                      const TFHEpp::EvalKey& evalKey);
+std::shared_ptr<IyokanStarpuTask> runIyokanStarpuRamGateBootstrapBatch(
+    const std::vector<IyokanTRLWE*>& outputs,
+    const std::vector<IyokanTLWE>& inputs,
+    const TFHEpp::EvalKey& evalKey);
 
 }  // namespace Tangor

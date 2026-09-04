@@ -96,7 +96,23 @@ CUDA mode uses StarPU's `eager` scheduler by default; CPU-only mode uses
 streams per SM (`TANGOR_GATE_CUDA_WORKERS_PER_GPU`) and one RAM-refresh stream
 per SM (`TANGOR_RAM_CUDA_WORKERS_PER_GPU`). `STARPU_NWORKER_PER_CUDA` is left
 at one worker per device by default because it is a host thread, not a CUDA
-stream. CPU-only execution uses the same graph without CUDA workers.
+stream. Each CUDA device has its own event dispatcher, avoiding device-context
+switches in the hot polling and copy paths. CPU-only execution uses the same
+graph without CUDA workers.
+
+CUDA MUX gates can use contiguous, asynchronous batches by setting
+`TANGOR_MUX_CUDA_BATCH_SIZE` to a positive integer. The default is `1`, which
+selects the legacy single-MUX launch path; on the tested two-A100 system, larger
+batches improved Chrysoberyl by less than the required 5% default-change
+threshold. A partial batch launches immediately—the dispatcher does not delay
+ready work merely to fill it. Binary and MUX launches share the same
+two-blocks-per-SM device budget.
+
+RAM-write CMUX chunking is available for performance experiments through
+`IYOKAN_RAM_CMUX_CHUNK_SIZE`. A positive value groups that many contiguous RAM
+words into one CPU task and submits their GPU refreshes as one aggregate task;
+`0` selects the original one-task-per-word graph and is the default. The RAM
+read reduction tree is unchanged.
 
 ### StarPU diagnostics
 
@@ -104,6 +120,13 @@ Profiling is off by default. Build with `-DTANGOR_STARPU_PROFILE=ON` to enable
 worker/per-task reports and FxT tracing by default. This requires the `fxt`
 development package; environment variables still override the defaults, so
 reports can be redirected or disabled without rebuilding.
+
+Set `TANGOR_RUNTIME_PROFILE=1` on any build to report the work performed
+outside native StarPU codelets: CPU CMUX chains, circuit bootstrapping,
+sample-extract/key-switch work, and queue/service latency for the custom CUDA
+gate and RAM-refresh pools. It can be combined with `STARPU_PROFILING=1` and
+`STARPU_WORKER_STATS=1` for a complete host-side report. Profiling adds timing
+and atomic-counter overhead and is therefore disabled by default.
 
 The evaluator cannot inspect encrypted termination itself. For KVSP's bundled
 `fib(5)` input, a plaintext emulator establishes that 224 cycles are required.
