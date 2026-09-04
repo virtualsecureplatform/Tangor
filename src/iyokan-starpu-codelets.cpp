@@ -6,6 +6,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <deque>
 #include <limits>
 #include <mutex>
@@ -21,6 +22,10 @@
 #include <cuda_runtime.h>
 #include <include/cufhe_gpu.cuh>
 #endif
+#ifdef TANGOR_HAS_CUPTI
+#include <cupti.h>
+#include <cupti_activity.h>
+#endif
 
 namespace Tangor {
 struct IyokanStarpuTask::State {
@@ -28,6 +33,10 @@ struct IyokanStarpuTask::State {
     std::atomic_int error{0};
     std::atomic_size_t remaining{1};
     starpu_data_handle_t output{};
+    std::uint64_t criticalOperationId = 0;
+    int criticalNodeId = -1;
+    std::string criticalKind;
+    std::chrono::steady_clock::time_point criticalQueuedAt{};
 };
 
 namespace {
@@ -69,6 +78,14 @@ thread_local bool captureProfileActive = false;
 size_t profileIndex(IyokanProfileKind kind)
 {
     return static_cast<size_t>(kind);
+}
+
+const char* gateProfileName(IyokanBinaryGate gate)
+{
+    constexpr std::array<const char*, 9> names{
+        "and", "nand", "andnot", "or", "nor", "ornot", "xor", "xnor",
+        "mux"};
+    return names.at(static_cast<size_t>(gate));
 }
 
 const char* profileName(IyokanProfileKind kind)
@@ -177,6 +194,264 @@ std::unordered_map<P::T*, starpu_data_handle_t> persistentHandles;
 std::unordered_map<void*, starpu_data_handle_t> persistentVariableHandles;
 thread_local bool captureActive = false;
 thread_local std::shared_ptr<IyokanStarpuTask> capturedTask;
+std::atomic_bool criticalProfileEnabled{false};
+std::atomic_uint64_t nextCriticalOperationId{1};
+std::mutex criticalProfileMutex;
+ProfileClock::time_point criticalCycleStart = ProfileClock::now();
+std::vector<IyokanCriticalOperation> criticalOperations;
+std::vector<unsigned> criticalGateBlockBudgets;
+std::vector<unsigned> criticalRamBlockBudgets;
+thread_local int captureCriticalNodeId = -1;
+thread_local std::string captureCriticalKind;
+
+#ifdef TANGOR_HAS_CUPTI
+struct RawCudaActivity {
+    std::uint32_t correlationId = 0;
+    std::string kind;
+    std::string name;
+    std::uint64_t start = 0, end = 0, bytes = 0;
+    int device = -1;
+    std::uint64_t stream = 0;
+    int gridX = 0, gridY = 0, gridZ = 0;
+    int blockX = 0, blockY = 0, blockZ = 0;
+};
+
+std::once_flag cuptiInitializeOnce;
+std::atomic_bool cuptiCapturing{false};
+std::atomic_bool cuptiFailed{false};
+std::atomic_uint64_t cuptiDroppedRecords{0};
+std::unordered_map<std::uint32_t, std::uint64_t> cuptiCorrelations;
+std::vector<RawCudaActivity> rawCudaActivities;
+std::uint64_t cuptiCycleStartTimestamp = 0, cuptiCycleEndTimestamp = 0;
+std::uint64_t hostCycleStartTimestamp = 0, hostCycleEndTimestamp = 0;
+std::uint64_t cuptiClockUncertainty = 0;
+
+std::uint64_t steadyEpochNanoseconds(ProfileClock::time_point value)
+{
+    return static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            value.time_since_epoch()).count());
+}
+
+void sampleCuptiClock(std::uint64_t& cuptiTimestamp,
+                      std::uint64_t& hostTimestamp)
+{
+    const auto before = ProfileClock::now();
+    if (cuptiGetTimestamp(&cuptiTimestamp) != CUPTI_SUCCESS) {
+        cuptiFailed.store(true, std::memory_order_relaxed);
+        cuptiTimestamp = 0;
+    }
+    const auto after = ProfileClock::now();
+    hostTimestamp = (steadyEpochNanoseconds(before) +
+                     steadyEpochNanoseconds(after)) / 2;
+    cuptiClockUncertainty = std::max(
+        cuptiClockUncertainty, profileElapsed(before, after));
+}
+
+void CUPTIAPI criticalBufferRequested(std::uint8_t** buffer, size_t* size,
+                                      size_t* maximumRecords)
+{
+    constexpr size_t bufferSize = 4 * 1024 * 1024;
+    *buffer = static_cast<std::uint8_t*>(std::malloc(bufferSize));
+    *size = *buffer ? bufferSize : 0;
+    *maximumRecords = 0;
+    if (!*buffer) cuptiFailed.store(true, std::memory_order_relaxed);
+}
+
+void CUPTIAPI criticalBufferCompleted(CUcontext context, std::uint32_t stream,
+                                      std::uint8_t* buffer, size_t,
+                                      size_t validSize)
+{
+    if (buffer == nullptr) return;
+    if (cuptiCapturing.load(std::memory_order_relaxed)) {
+        std::lock_guard<std::mutex> lock(criticalProfileMutex);
+        CUpti_Activity* record = nullptr;
+        while (cuptiActivityGetNextRecord(buffer, validSize, &record) ==
+               CUPTI_SUCCESS) {
+            if (record->kind == CUPTI_ACTIVITY_KIND_EXTERNAL_CORRELATION) {
+                const auto* correlation =
+                    reinterpret_cast<const CUpti_ActivityExternalCorrelation*>(record);
+                if (correlation->externalKind ==
+                    CUPTI_EXTERNAL_CORRELATION_KIND_CUSTOM0)
+                    cuptiCorrelations[correlation->correlationId] =
+                        correlation->externalId;
+            }
+            else if (record->kind == CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL) {
+                const auto* kernel =
+                    reinterpret_cast<const CUpti_ActivityKernel12*>(record);
+                rawCudaActivities.push_back(
+                    {kernel->correlationId, "kernel",
+                     kernel->name ? kernel->name : "", kernel->start,
+                     kernel->end, 0, static_cast<int>(kernel->deviceId),
+                     kernel->streamId, kernel->gridX, kernel->gridY,
+                     kernel->gridZ, kernel->blockX, kernel->blockY,
+                     kernel->blockZ});
+            }
+            else if (record->kind == CUPTI_ACTIVITY_KIND_MEMCPY) {
+                const auto* copy =
+                    reinterpret_cast<const CUpti_ActivityMemcpy6*>(record);
+                const char* copyName = "memcpy";
+                switch (copy->copyKind) {
+                case CUPTI_ACTIVITY_MEMCPY_KIND_HTOD: copyName = "h2d"; break;
+                case CUPTI_ACTIVITY_MEMCPY_KIND_DTOH: copyName = "d2h"; break;
+                case CUPTI_ACTIVITY_MEMCPY_KIND_DTOD: copyName = "d2d"; break;
+                case CUPTI_ACTIVITY_MEMCPY_KIND_HTOH: copyName = "h2h"; break;
+                default: break;
+                }
+                rawCudaActivities.push_back(
+                    {copy->correlationId, "memcpy", copyName, copy->start,
+                     copy->end, copy->bytes, static_cast<int>(copy->deviceId),
+                     copy->streamId});
+            }
+        }
+        size_t dropped = 0;
+        if (cuptiActivityGetNumDroppedRecords(context, stream, &dropped) ==
+            CUPTI_SUCCESS)
+            cuptiDroppedRecords.fetch_add(dropped, std::memory_order_relaxed);
+    }
+    std::free(buffer);
+}
+
+void initializeCriticalCupti()
+{
+    std::call_once(cuptiInitializeOnce, [] {
+        if (cuptiActivityRegisterCallbacks(criticalBufferRequested,
+                                           criticalBufferCompleted) !=
+                CUPTI_SUCCESS ||
+            // External-correlation records are emitted for CUDA API activity
+            // records.  The custom pools launch through the runtime API, so
+            // enabling EXTERNAL_CORRELATION alone cannot connect a kernel or
+            // copy correlationId back to our operation ID.
+            cuptiActivityEnable(CUPTI_ACTIVITY_KIND_RUNTIME) != CUPTI_SUCCESS ||
+            cuptiActivityEnable(CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL) !=
+                CUPTI_SUCCESS ||
+            cuptiActivityEnable(CUPTI_ACTIVITY_KIND_MEMCPY) != CUPTI_SUCCESS ||
+            cuptiActivityEnable(CUPTI_ACTIVITY_KIND_EXTERNAL_CORRELATION) !=
+                CUPTI_SUCCESS)
+            cuptiFailed.store(true, std::memory_order_relaxed);
+    });
+}
+
+class CriticalCuptiCorrelation {
+public:
+    explicit CriticalCuptiCorrelation(std::uint64_t operationId)
+        : active_(operationId != 0 && iyokanCriticalProfileEnabled())
+    {
+        if (active_ && cuptiActivityPushExternalCorrelationId(
+                           CUPTI_EXTERNAL_CORRELATION_KIND_CUSTOM0,
+                           operationId) != CUPTI_SUCCESS) {
+            cuptiFailed.store(true, std::memory_order_relaxed);
+            active_ = false;
+        }
+    }
+    ~CriticalCuptiCorrelation()
+    {
+        if (!active_) return;
+        std::uint64_t ignored = 0;
+        if (cuptiActivityPopExternalCorrelationId(
+                CUPTI_EXTERNAL_CORRELATION_KIND_CUSTOM0, &ignored) !=
+            CUPTI_SUCCESS)
+            cuptiFailed.store(true, std::memory_order_relaxed);
+    }
+private:
+    bool active_;
+};
+#else
+class CriticalCuptiCorrelation {
+public:
+    explicit CriticalCuptiCorrelation(std::uint64_t) {}
+};
+#endif
+
+std::uint64_t criticalNanoseconds(ProfileClock::time_point value)
+{
+    if (value <= criticalCycleStart) return 0;
+    return profileElapsed(criticalCycleStart, value);
+}
+
+void appendCriticalOperation(std::uint64_t id, int nodeId,
+                             const std::string& resource,
+                             const std::string& kind,
+                             ProfileClock::time_point queued,
+                             ProfileClock::time_point started,
+                             ProfileClock::time_point finished, int device,
+                             std::uint64_t stream, unsigned batch = 1,
+                             ProfileClock::time_point submitted = {})
+{
+    if (!criticalProfileEnabled.load(std::memory_order_relaxed)) return;
+    IyokanCriticalOperation operation;
+    operation.id = id;
+    operation.nodeId = nodeId;
+    operation.resource = resource;
+    operation.kind = kind;
+    operation.submittedNs = criticalNanoseconds(
+        submitted == ProfileClock::time_point{} ? queued : submitted);
+    operation.queuedNs = criticalNanoseconds(queued);
+    operation.startedNs = criticalNanoseconds(started);
+    operation.finishedNs = criticalNanoseconds(finished);
+    operation.device = device;
+    operation.stream = stream;
+    operation.batch = batch;
+    std::lock_guard<std::mutex> lock(criticalProfileMutex);
+    criticalOperations.push_back(std::move(operation));
+}
+
+std::uint64_t currentThreadCPUNanoseconds()
+{
+    timespec value{};
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &value) != 0) return 0;
+    return static_cast<std::uint64_t>(value.tv_sec) * 1000000000ULL +
+           static_cast<std::uint64_t>(value.tv_nsec);
+}
+
+void initializeCriticalState(
+    const std::shared_ptr<IyokanStarpuTask::State>& state)
+{
+    if (!criticalProfileEnabled.load(std::memory_order_relaxed)) return;
+    state->criticalOperationId = nextCriticalOperationId.fetch_add(
+        1, std::memory_order_relaxed);
+    state->criticalNodeId = captureCriticalNodeId;
+    state->criticalKind = captureCriticalKind;
+    state->criticalQueuedAt = ProfileClock::now();
+}
+
+class CriticalStarpuCpuSpan {
+public:
+    CriticalStarpuCpuSpan()
+    {
+        if (!iyokanCriticalProfileEnabled()) return;
+        started_ = ProfileClock::now();
+        cpuStarted_ = currentThreadCPUNanoseconds();
+        starpu_task* task = starpu_task_get_current();
+        if (task == nullptr || task->callback_arg == nullptr) return;
+        const auto* holder = static_cast<const std::shared_ptr<
+            IyokanStarpuTask::State>*>(task->callback_arg);
+        state_ = holder->get();
+    }
+
+    ~CriticalStarpuCpuSpan()
+    {
+        if (state_ == nullptr || state_->criticalOperationId == 0) return;
+        const auto finished = ProfileClock::now();
+        IyokanCriticalOperation operation;
+        operation.id = state_->criticalOperationId;
+        operation.nodeId = state_->criticalNodeId;
+        operation.resource = "starpu_cpu";
+        operation.kind = state_->criticalKind;
+        operation.submittedNs = criticalNanoseconds(state_->criticalQueuedAt);
+        operation.queuedNs = criticalNanoseconds(state_->criticalQueuedAt);
+        operation.startedNs = criticalNanoseconds(started_);
+        operation.finishedNs = criticalNanoseconds(finished);
+        operation.threadCpuNs = currentThreadCPUNanoseconds() - cpuStarted_;
+        std::lock_guard<std::mutex> lock(criticalProfileMutex);
+        criticalOperations.push_back(std::move(operation));
+    }
+
+private:
+    IyokanStarpuTask::State* state_ = nullptr;
+    ProfileClock::time_point started_;
+    std::uint64_t cpuStarted_ = 0;
+};
 
 struct CMUXBatchArguments {
     unsigned count;
@@ -213,6 +488,9 @@ struct RamBootstrapJob {
     std::shared_ptr<IyokanStarpuTask::State> state;
     ProfileClock::time_point queuedAt{ProfileClock::now()};
     ProfileClock::time_point launchedAt{};
+    std::uint64_t criticalOperationId = 0;
+    int criticalNodeId = -1;
+    std::string criticalKind;
 };
 
 class RamBootstrapCudaPool {
@@ -240,7 +518,15 @@ public:
             DeviceQueue& queue = *deviceQueues_[device];
             {
                 std::lock_guard<std::mutex> lock(queue.mutex);
-                queue.jobs.push_back({outputs[i], inputs[i], state});
+                RamBootstrapJob job{outputs[i], inputs[i], state,
+                                    ProfileClock::now(), {}, 0, -1, {}};
+                if (criticalProfileEnabled.load(std::memory_order_relaxed)) {
+                    job.criticalOperationId = nextCriticalOperationId.fetch_add(
+                        1, std::memory_order_relaxed);
+                    job.criticalNodeId = captureCriticalNodeId;
+                    job.criticalKind = captureCriticalKind;
+                }
+                queue.jobs.push_back(std::move(job));
                 if (iyokanRuntimeProfileEnabled())
                     updateMaximum(ramMaximumQueueDepth, queue.jobs.size());
             }
@@ -307,6 +593,10 @@ private:
             throw std::runtime_error("Tangor found no CUDA SMs for RAM refresh");
 
         devices_ = devices;
+        {
+            std::lock_guard<std::mutex> profileLock(criticalProfileMutex);
+            criticalRamBlockBudgets = workersPerDevice;
+        }
         deviceQueues_.reserve(devices);
         for (unsigned device = 0; device < devices; ++device)
             deviceQueues_.emplace_back(std::make_unique<DeviceQueue>());
@@ -368,6 +658,11 @@ private:
             recordIyokanRuntimeProfile(
                 IyokanProfileKind::CudaRamService,
                 profileElapsed(job.launchedAt, finishedAt));
+        appendCriticalOperation(
+            job.criticalOperationId, job.criticalNodeId, "cuda_ram",
+            job.criticalKind.empty() ? "ram_bootstrap" : job.criticalKind,
+            job.queuedAt, job.launchedAt, finishedAt, slot.device,
+            reinterpret_cast<std::uintptr_t>(slot.stream.st()));
         if (status == cudaSuccess)
             *job.output = slot.output.trlwehost;
         else
@@ -414,6 +709,7 @@ private:
             recordIyokanRuntimeProfile(
                 IyokanProfileKind::CudaRamQueue,
                 profileElapsed(job.queuedAt, job.launchedAt));
+        CriticalCuptiCorrelation correlation(job.criticalOperationId);
         slot.input.tlwehost = job.input;
         cufhe::GateBootstrappingTLWE2TRLWElvl01NTT(slot.output, slot.input,
                                                    slot.stream);
@@ -477,6 +773,10 @@ struct GateBootstrapJob {
     std::shared_ptr<IyokanStarpuTask::State> state;
     ProfileClock::time_point queuedAt{};
     ProfileClock::time_point launchedAt{};
+    ProfileClock::time_point submittedAt{};
+    std::uint64_t criticalOperationId = 0;
+    int criticalNodeId = -1;
+    std::string criticalKind;
 };
 
 struct GateBootstrapCompletion {
@@ -604,6 +904,10 @@ private:
         }
 
         devices_ = devices;
+        {
+            std::lock_guard<std::mutex> profileLock(criticalProfileMutex);
+            criticalGateBlockBudgets = workersPerDevice;
+        }
         deviceQueues_.reserve(devices);
         for (unsigned device = 0; device < devices; ++device)
             deviceQueues_.emplace_back(std::make_unique<DeviceQueue>());
@@ -771,6 +1075,12 @@ private:
             gateProfileKindServiceNanoseconds[static_cast<size_t>(job.gate)]
                 .fetch_add(serviceNanoseconds, std::memory_order_relaxed);
         }
+        appendCriticalOperation(
+            job.criticalOperationId, job.criticalNodeId, "cuda_gate",
+            gateProfileName(job.gate), job.queuedAt, job.launchedAt,
+            finishedAt, slot.device,
+            reinterpret_cast<std::uintptr_t>(slot.stream.st()), 1,
+            job.submittedAt);
         if (status == cudaSuccess)
             *job.output = slot.output.tlwehost;
         else
@@ -797,6 +1107,12 @@ private:
                 gateProfileKindServiceNanoseconds[static_cast<size_t>(job.gate)]
                     .fetch_add(serviceNanoseconds, std::memory_order_relaxed);
             }
+            appendCriticalOperation(
+                job.criticalOperationId, job.criticalNodeId, "cuda_gate",
+                gateProfileName(job.gate), job.queuedAt, job.launchedAt,
+                finishedAt, slot.device,
+                reinterpret_cast<std::uintptr_t>(slot.stream.st()),
+                static_cast<unsigned>(slot.jobs.size()), job.submittedAt);
             if (status == cudaSuccess)
                 std::copy_n(slot.outputHost + i * BatchSlot::tlweElements,
                             BatchSlot::tlweElements, job.output->begin());
@@ -860,6 +1176,7 @@ private:
             recordIyokanRuntimeProfile(
                 IyokanProfileKind::CudaGateQueue,
                 profileElapsed(job.queuedAt, job.launchedAt));
+        CriticalCuptiCorrelation correlation(job.criticalOperationId);
         slot.first.tlwehost = *job.first;
         slot.second.tlwehost = *job.second;
         cudaMemcpyAsync(slot.first.tlwedevices[slot.device],
@@ -949,6 +1266,8 @@ private:
             std::copy(job.third->begin(), job.third->end(),
                       slot.thirdHost + i * BatchSlot::tlweElements);
         }
+        CriticalCuptiCorrelation correlation(
+            slot.jobs.empty() ? 0 : slot.jobs.front().criticalOperationId);
         const size_t bytes =
             slot.jobs.size() * BatchSlot::tlweElements * sizeof(P::T);
         const auto stream = slot.stream.st();
@@ -1177,6 +1496,7 @@ template <int caSign, int cbSign,
           std::make_signed_t<typename P::T> offset>
 void binaryCodelet(void* buffers[], void*)
 {
+    CriticalStarpuCpuSpan criticalSpan;
     IyokanTLWE output, left, right;
     const auto* leftData = reinterpret_cast<const P::T*>(
         STARPU_VECTOR_GET_PTR(buffers[1]));
@@ -1196,6 +1516,7 @@ void binaryCodelet(void* buffers[], void*)
 
 void notCodelet(void* buffers[], void*)
 {
+    CriticalStarpuCpuSpan criticalSpan;
     auto* output = reinterpret_cast<P::T*>(STARPU_VECTOR_GET_PTR(buffers[0]));
     const auto* input = reinterpret_cast<const P::T*>(
         STARPU_VECTOR_GET_PTR(buffers[1]));
@@ -1205,6 +1526,7 @@ void notCodelet(void* buffers[], void*)
 
 void muxCodelet(void* buffers[], void*)
 {
+    CriticalStarpuCpuSpan criticalSpan;
     IyokanTLWE output, select, whenTrue, whenFalse;
     const std::array<void*, 3> inputs{buffers[1], buffers[2], buffers[3]};
     const auto copyInput = [](IyokanTLWE& destination, void* source) {
@@ -1224,6 +1546,7 @@ void muxCodelet(void* buffers[], void*)
 
 void cmuxFFTCodelet(void* buffers[], void*)
 {
+    CriticalStarpuCpuSpan criticalSpan;
     auto& output = *reinterpret_cast<IyokanTRLWE*>(
         STARPU_VARIABLE_GET_PTR(buffers[0]));
     const auto& select = *reinterpret_cast<const IyokanTRGSWFFT*>(
@@ -1237,6 +1560,7 @@ void cmuxFFTCodelet(void* buffers[], void*)
 
 void cmuxFFTInPlaceTrueCodelet(void* buffers[], void*)
 {
+    CriticalStarpuCpuSpan criticalSpan;
     auto& output = *reinterpret_cast<IyokanTRLWE*>(
         STARPU_VARIABLE_GET_PTR(buffers[0]));
     const auto& select = *reinterpret_cast<const IyokanTRGSWFFT*>(
@@ -1249,6 +1573,7 @@ void cmuxFFTInPlaceTrueCodelet(void* buffers[], void*)
 
 void cmuxFFTInPlaceFalseCodelet(void* buffers[], void*)
 {
+    CriticalStarpuCpuSpan criticalSpan;
     auto& output = *reinterpret_cast<IyokanTRLWE*>(
         STARPU_VARIABLE_GET_PTR(buffers[0]));
     const auto& select = *reinterpret_cast<const IyokanTRGSWFFT*>(
@@ -1261,6 +1586,7 @@ void cmuxFFTInPlaceFalseCodelet(void* buffers[], void*)
 
 void cmuxFFTBatchCodelet(void* buffers[], void* clArg)
 {
+    CriticalStarpuCpuSpan criticalSpan;
     const auto& args = *static_cast<const CMUXBatchArguments*>(clArg);
     for (unsigned i = 0; i < args.count; ++i) {
         const auto& op = args.operations[i];
@@ -1281,6 +1607,7 @@ void cmuxFFTBatchCodelet(void* buffers[], void* clArg)
 
 void muxWoSECodelet(void* buffers[], void*)
 {
+    CriticalStarpuCpuSpan criticalSpan;
     const bool profiling = iyokanRuntimeProfileEnabled();
     const auto startedAt = profiling ? ProfileClock::now()
                                      : ProfileClock::time_point{};
@@ -1302,6 +1629,7 @@ void muxWoSECodelet(void* buffers[], void*)
 
 void ramGateBootstrapCodelet(void* buffers[], void*)
 {
+    CriticalStarpuCpuSpan criticalSpan;
     auto& output = *reinterpret_cast<IyokanTRLWE*>(
         STARPU_VARIABLE_GET_PTR(buffers[0]));
     const auto& input = *reinterpret_cast<const IyokanTLWE*>(
@@ -1491,6 +1819,7 @@ std::shared_ptr<IyokanStarpuTask> submitAsync(
         handles[i] = persistentHandleFor(*values[i]);
 
     auto state = std::make_shared<IyokanStarpuTask::State>();
+    initializeCriticalState(state);
     state->output = handles[0];
     auto* callbackState =
         new std::shared_ptr<IyokanStarpuTask::State>(state);
@@ -1553,12 +1882,18 @@ std::shared_ptr<IyokanStarpuTask> submitCudaGatePoolAsync(
 
     gateBootstrapCudaPool.prepare(configuredCudaDevices);
     auto state = std::make_shared<IyokanStarpuTask::State>();
+    initializeCriticalState(state);
     state->output = handles[0];
     auto* callbackState =
         new std::shared_ptr<IyokanStarpuTask::State>(state);
     auto* job = new GateBootstrapJob{
         gate, values[0], values[1], values[2],
-        Count == 4 ? values[3] : nullptr, nullptr, state};
+        Count == 4 ? values[3] : nullptr, nullptr, state,
+        {}, {}, {}, 0, -1, {}};
+    job->criticalOperationId = state->criticalOperationId;
+    job->criticalNodeId = state->criticalNodeId;
+    job->criticalKind = state->criticalKind;
+    job->submittedAt = state->criticalQueuedAt;
 
     starpu_task* const task = starpu_task_create();
     task->cl = Count == 3 ? &cudaGatePoolBinaryCodelet : &cudaGatePoolMuxCodelet;
@@ -1595,6 +1930,7 @@ std::shared_ptr<IyokanStarpuTask> submitVariableAsync(
     }
 
     auto state = std::make_shared<IyokanStarpuTask::State>();
+    initializeCriticalState(state);
     state->output = handles[0];
     auto* callbackState =
         new std::shared_ptr<IyokanStarpuTask::State>(state);
@@ -1682,6 +2018,7 @@ std::shared_ptr<IyokanStarpuTask> submitCMUXBatchAsync(
     }
 
     auto state = std::make_shared<IyokanStarpuTask::State>();
+    initializeCriticalState(state);
     state->output = descriptors[args->operations[args->count - 1].output].handle;
     auto* callbackState = new std::shared_ptr<IyokanStarpuTask::State>(state);
     const int status = starpu_task_insert(
@@ -1730,6 +2067,7 @@ std::shared_ptr<IyokanStarpuTask> submitMuxWoSEAsync(
         persistentHandleFor(const_cast<IyokanTLWE&>(whenFalse))};
 
     auto state = std::make_shared<IyokanStarpuTask::State>();
+    initializeCriticalState(state);
     state->output = outputHandle;
     auto* callbackState =
         new std::shared_ptr<IyokanStarpuTask::State>(state);
@@ -1841,6 +2179,12 @@ unsigned iyokanStarpuFrontendWorkerCount()
                                           : configuredFrontendWorkers;
 }
 
+unsigned iyokanStarpuCPUWorkerCount()
+{
+    std::lock_guard<std::mutex> lock(backendMutex);
+    return configuredCpuWorkers;
+}
+
 bool iyokanStarpuUsesCuda()
 {
     std::lock_guard<std::mutex> lock(backendMutex);
@@ -1872,6 +2216,140 @@ void recordIyokanRuntimeProfile(IyokanProfileKind kind,
 void prepareIyokanStarpu(const TFHEpp::EvalKey& evalKey)
 {
     ensureStarpu(evalKey);
+}
+
+void setIyokanCriticalProfileEnabled(bool enabled)
+{
+    criticalProfileEnabled.store(enabled, std::memory_order_release);
+#ifdef TANGOR_HAS_CUPTI
+    if (enabled && configuredCudaDevices != 0) {
+        initializeCriticalCupti();
+        if (cuptiFailed.load(std::memory_order_relaxed))
+            throw std::runtime_error(
+                "Tangor could not initialize CUPTI critical profiling");
+    }
+#elif defined(USE_CUFHEPP)
+    if (enabled && configuredCudaDevices != 0)
+        throw std::runtime_error(
+            "Tangor CUDA critical profiling was built without CUPTI support");
+#endif
+}
+
+bool iyokanCriticalProfileEnabled()
+{
+    return criticalProfileEnabled.load(std::memory_order_acquire);
+}
+
+void beginIyokanCriticalProfileCycle(std::uint64_t steadyClockStartNs)
+{
+    if (!iyokanCriticalProfileEnabled()) return;
+#ifdef TANGOR_HAS_CUPTI
+    // Reset evaluation is intentionally not dumped. Drain its activity before
+    // replacing the cycle correlation maps so it cannot contaminate cycle 0.
+    if (cuptiCapturing.load(std::memory_order_acquire)) {
+        if (cuptiActivityFlushAll(CUPTI_ACTIVITY_FLAG_FLUSH_FORCED) !=
+            CUPTI_SUCCESS)
+            cuptiFailed.store(true, std::memory_order_relaxed);
+        cuptiCapturing.store(false, std::memory_order_release);
+    }
+#endif
+    {
+        std::lock_guard<std::mutex> lock(criticalProfileMutex);
+        criticalOperations.clear();
+        if (criticalOperations.capacity() < 65536)
+            criticalOperations.reserve(65536);
+        criticalCycleStart = steadyClockStartNs == 0
+            ? ProfileClock::now()
+            : ProfileClock::time_point(
+                  std::chrono::nanoseconds(steadyClockStartNs));
+#ifdef TANGOR_HAS_CUPTI
+        cuptiCorrelations.clear();
+        rawCudaActivities.clear();
+        if (rawCudaActivities.capacity() < 524288)
+            rawCudaActivities.reserve(524288);
+        if (cuptiCorrelations.bucket_count() < 524288)
+            cuptiCorrelations.reserve(524288);
+        cuptiDroppedRecords.store(0, std::memory_order_relaxed);
+        cuptiFailed.store(false, std::memory_order_relaxed);
+        cuptiClockUncertainty = 0;
+        if (configuredCudaDevices != 0)
+            sampleCuptiClock(cuptiCycleStartTimestamp,
+                             hostCycleStartTimestamp);
+#endif
+    }
+#ifdef TANGOR_HAS_CUPTI
+    if (configuredCudaDevices != 0)
+        cuptiCapturing.store(true, std::memory_order_release);
+#endif
+}
+
+IyokanCriticalProfileSnapshot endIyokanCriticalProfileCycle()
+{
+    IyokanCriticalProfileSnapshot snapshot;
+    if (!iyokanCriticalProfileEnabled()) return snapshot;
+#ifdef TANGOR_HAS_CUPTI
+    if (configuredCudaDevices != 0) {
+        sampleCuptiClock(cuptiCycleEndTimestamp, hostCycleEndTimestamp);
+        if (cuptiActivityFlushAll(CUPTI_ACTIVITY_FLAG_FLUSH_FORCED) !=
+            CUPTI_SUCCESS)
+            cuptiFailed.store(true, std::memory_order_relaxed);
+        cuptiCapturing.store(false, std::memory_order_release);
+    }
+#endif
+    std::lock_guard<std::mutex> lock(criticalProfileMutex);
+    snapshot.operations = criticalOperations;
+    snapshot.gateBlockBudgets = criticalGateBlockBudgets;
+    snapshot.ramBlockBudgets = criticalRamBlockBudgets;
+#ifdef TANGOR_HAS_CUPTI
+    snapshot.droppedRecords =
+        cuptiDroppedRecords.load(std::memory_order_relaxed);
+    snapshot.clockCalibrationUncertaintyNs = cuptiClockUncertainty;
+    snapshot.complete = !cuptiFailed.load(std::memory_order_relaxed) &&
+                        snapshot.droppedRecords == 0;
+    const long double scale =
+        cuptiCycleEndTimestamp > cuptiCycleStartTimestamp
+            ? static_cast<long double>(hostCycleEndTimestamp -
+                                       hostCycleStartTimestamp) /
+                  static_cast<long double>(cuptiCycleEndTimestamp -
+                                           cuptiCycleStartTimestamp)
+            : 1.0L;
+    const auto toCycleNanoseconds = [&](std::uint64_t timestamp) {
+        const long double host =
+            static_cast<long double>(hostCycleStartTimestamp) +
+            static_cast<long double>(timestamp - cuptiCycleStartTimestamp) *
+                scale;
+        const long double cycleStart =
+            static_cast<long double>(steadyEpochNanoseconds(criticalCycleStart));
+        return host <= cycleStart
+            ? std::uint64_t{0}
+            : static_cast<std::uint64_t>(host - cycleStart);
+    };
+    for (const auto& raw : rawCudaActivities) {
+        IyokanCriticalProfileSnapshot::CudaActivity activity;
+        const auto correlation = cuptiCorrelations.find(raw.correlationId);
+        if (correlation == cuptiCorrelations.end()) {
+            snapshot.complete = false;
+        }
+        else {
+            activity.operationId = correlation->second;
+        }
+        activity.kind = raw.kind;
+        activity.name = raw.name;
+        activity.startNs = toCycleNanoseconds(raw.start);
+        activity.endNs = toCycleNanoseconds(raw.end);
+        activity.bytes = raw.bytes;
+        activity.device = raw.device;
+        activity.stream = raw.stream;
+        activity.gridX = raw.gridX;
+        activity.gridY = raw.gridY;
+        activity.gridZ = raw.gridZ;
+        activity.blockX = raw.blockX;
+        activity.blockY = raw.blockY;
+        activity.blockZ = raw.blockZ;
+        snapshot.cudaActivities.push_back(std::move(activity));
+    }
+#endif
+    return snapshot;
 }
 
 void shutdownIyokanStarpu()
@@ -1936,7 +2414,7 @@ void IyokanStarpuTask::synchronizeOutput() const
         throw std::runtime_error("Tangor could not synchronize a StarPU output");
 }
 
-void beginIyokanStarpuCapture()
+void beginIyokanStarpuCapture(int nodeId, const std::string& kind)
 {
     if (captureActive)
         throw std::runtime_error("Tangor nested an Iyokan StarPU capture");
@@ -1944,6 +2422,8 @@ void beginIyokanStarpuCapture()
         throw std::runtime_error("Tangor retained a CMUX batch across captures");
     captureActive = true;
     capturedTask.reset();
+    captureCriticalNodeId = nodeId;
+    captureCriticalKind = kind;
     captureProfileActive = iyokanRuntimeProfileEnabled();
     if (captureProfileActive) {
         captureProfileStart = ProfileClock::now();
@@ -1963,6 +2443,8 @@ std::shared_ptr<IyokanStarpuTask> endIyokanStarpuCapture()
             captureProfileCmuxOperations);
     captureProfileActive = false;
     captureActive = false;
+    captureCriticalNodeId = -1;
+    captureCriticalKind.clear();
     return std::move(capturedTask);
 }
 
@@ -2196,8 +2678,11 @@ std::shared_ptr<IyokanStarpuTask> runIyokanStarpuRamGateBootstrapBatch(
     if (configuredCudaDevices == 0)
         throw std::runtime_error(
             "Tangor RAM bootstrap batching requires a CUDA device");
-    return ramBootstrapCudaPool.submitBatch(outputs, inputs,
-                                            configuredCudaDevices);
+    auto task = ramBootstrapCudaPool.submitBatch(outputs, inputs,
+                                                 configuredCudaDevices);
+    if (captureActive)
+        captureTask(task);
+    return task;
 #else
     (void)outputs;
     (void)inputs;

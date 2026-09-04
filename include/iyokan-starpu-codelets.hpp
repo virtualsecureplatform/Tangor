@@ -2,6 +2,7 @@
 
 #include <memory>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #include <tfhe++.hpp>
@@ -17,6 +18,7 @@ namespace Tangor {
 // required to keep the GPU busy without creating that many host threads.
 void configureIyokanStarpu(unsigned cpuWorkers, unsigned cudaDevices,
                            unsigned frontendWorkers);
+unsigned iyokanStarpuCPUWorkerCount();
 unsigned iyokanStarpuFrontendWorkerCount();
 bool iyokanStarpuUsesCuda();
 enum class IyokanProfileKind {
@@ -35,6 +37,51 @@ void recordIyokanRuntimeProfile(IyokanProfileKind kind,
                                 std::uint64_t operations = 1);
 void prepareIyokanStarpu(const TFHEpp::EvalKey& evalKey);
 void shutdownIyokanStarpu();
+
+struct IyokanCriticalOperation {
+    std::uint64_t id = 0;
+    int nodeId = -1;
+    std::string resource;
+    std::string kind;
+    std::uint64_t submittedNs = 0;
+    std::uint64_t queuedNs = 0;
+    std::uint64_t startedNs = 0;
+    std::uint64_t finishedNs = 0;
+    std::uint64_t threadCpuNs = 0;
+    int device = -1;
+    std::uint64_t stream = 0;
+    unsigned batch = 1;
+};
+
+struct IyokanCriticalProfileSnapshot {
+    std::vector<IyokanCriticalOperation> operations;
+    struct CudaActivity {
+        std::uint64_t operationId = 0;
+        std::string kind;
+        std::string name;
+        std::uint64_t startNs = 0;
+        std::uint64_t endNs = 0;
+        std::uint64_t bytes = 0;
+        int device = -1;
+        std::uint64_t stream = 0;
+        int gridX = 0, gridY = 0, gridZ = 0;
+        int blockX = 0, blockY = 0, blockZ = 0;
+    };
+    std::vector<CudaActivity> cudaActivities;
+    std::vector<unsigned> gateBlockBudgets;
+    std::vector<unsigned> ramBlockBudgets;
+    bool complete = true;
+    std::uint64_t droppedRecords = 0;
+    std::uint64_t clockCalibrationUncertaintyNs = 0;
+};
+
+// The critical profiler is entirely opt-in. These calls delimit one Iyokan
+// graph cycle and correlate Tangor's asynchronous work with the graph node
+// that submitted it.
+void setIyokanCriticalProfileEnabled(bool enabled);
+bool iyokanCriticalProfileEnabled();
+void beginIyokanCriticalProfileCycle(std::uint64_t steadyClockStartNs = 0);
+IyokanCriticalProfileSnapshot endIyokanCriticalProfileCycle();
 
 // The KVSP/Iyokan frontend represents every ordinary circuit wire as a
 // level-0 TLWE. Tangor's original experiment instead used level-1 wires, so
@@ -70,7 +117,7 @@ public:
 private:
     std::shared_ptr<State> state_;
 
-    friend void beginIyokanStarpuCapture();
+    friend void beginIyokanStarpuCapture(int, const std::string&);
     friend std::shared_ptr<IyokanStarpuTask> endIyokanStarpuCapture();
     friend void runIyokanStarpuBinaryGate(IyokanBinaryGate, IyokanTLWE&,
                                           const IyokanTLWE&,
@@ -88,7 +135,8 @@ private:
 // These delimit the synchronous Iyokan task body.  When active, ordinary
 // gate calls enqueue one StarPU task and return immediately; outside this
 // scope the public gate API retains its synchronous behaviour.
-void beginIyokanStarpuCapture();
+void beginIyokanStarpuCapture(int nodeId = -1,
+                              const std::string& kind = std::string());
 std::shared_ptr<IyokanStarpuTask> endIyokanStarpuCapture();
 void synchronizeIyokanStarpuCapture();
 

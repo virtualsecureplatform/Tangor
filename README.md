@@ -128,6 +128,22 @@ gate and RAM-refresh pools. It can be combined with `STARPU_PROFILING=1` and
 `STARPU_WORKER_STATS=1` for a complete host-side report. Profiling adds timing
 and atomic-counter overhead and is therefore disabled by default.
 
+Use `--critical-profile-prefix PATH` when the dependency path and resource
+pressure must be correlated for each emulated cycle. The evaluator writes
+`PATH-<cycle>.json` and prints compact `CPROF:` lines. The JSON contains the
+causal Iyokan graph (late DFF feedback is marked noncausal), the observed
+releasing-dependency chain, CPU time, StarPU operations, CUDA gate/RAM queue
+latency, and per-device CUPTI kernel and copy activity. Nodes are attributed to
+`core:<name>`, `ram:<name>`, `rom:<name>`, or `bridge` domains so total work can
+be compared with critical-path work directly. Profiles with dropped or
+uncorrelated runtime records are marked incomplete and do not make a tuning
+recommendation.
+
+CUPTI support is built by default in CUDA configurations and can be disabled
+with `-DTANGOR_ENABLE_CUPTI_PROFILE=OFF`. A GPU run that requests critical
+profiling fails early if its binary lacks CUPTI support; CPU-only critical
+profiling remains available.
+
 The evaluator cannot inspect encrypted termination itself. For KVSP's bundled
 `fib(5)` input, a plaintext emulator establishes that 224 cycles are required.
 Decrypt the resulting packet to confirm `f0 = true` and `x10 = 5`:

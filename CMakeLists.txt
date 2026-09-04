@@ -41,6 +41,8 @@ option(TANGOR_FETCH_IYOKAN_COMPAT
 option(TANGOR_KVSP_STARPU_GATE_OFFLOAD "Schedule KVSP homomorphic gates with StarPU" ON)
 option(TANGOR_STARPU_PROFILE
        "Enable StarPU worker/task profiling and FxT tracing by default" OFF)
+option(TANGOR_ENABLE_CUPTI_PROFILE
+       "Enable CUPTI activity capture for opt-in Iyokan critical profiling" ON)
 if(TANGOR_STARPU_PROFILE)
     add_compile_definitions(TANGOR_STARPU_PROFILE_DEFAULT=1)
 endif()
