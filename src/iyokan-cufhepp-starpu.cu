@@ -64,6 +64,7 @@ bool initializeIyokanCufhepp(const TFHEpp::EvalKey& evalKey)
 
     cufhe::SetGPUNum(deviceCount);
     cufhe::Initialize(evalKey);
+    cufhe::InitializeCircuitBootstrapping(evalKey, deviceCount);
     cufheppInitialized = true;
     std::atexit(cleanupIyokanCufhepp);
     return true;
@@ -72,6 +73,7 @@ bool initializeIyokanCufhepp(const TFHEpp::EvalKey& evalKey)
 void cleanupIyokanCufhepp()
 {
     if (!cufheppInitialized) return;
+    cufhe::CleanUpCircuitBootstrapping();
     cufhe::CleanUp();
     cufheppInitialized = false;
 }

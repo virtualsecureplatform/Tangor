@@ -192,6 +192,8 @@ void printRuntimeProfile()
 std::mutex persistentHandlesMutex;
 std::unordered_map<P::T*, starpu_data_handle_t> persistentHandles;
 std::unordered_map<void*, starpu_data_handle_t> persistentVariableHandles;
+std::atomic_bool hasPersistentHandles{false};
+std::atomic_bool hasPersistentVariableHandles{false};
 thread_local bool captureActive = false;
 thread_local std::shared_ptr<IyokanStarpuTask> capturedTask;
 std::atomic_bool criticalProfileEnabled{false};
@@ -515,31 +517,170 @@ static cufhe::GateOpKind toCufheGateKind(IyokanBinaryGate gate)
     return cufhe::GateOpKind::NAND;
 }
 
-// Batched, load-balanced multi-GPU RAM refresh pool.
-// Pulls contiguous batches from a shared queue across all A100 GPUs and
-// dispatches BootstrapTLWE2TRLWEBatch (cooperative 8/4-CTA for small bursts,
-// 1x for medium bursts, Batch2x for large bursts).
+// Unified multi-GPU priority pool for all A100 workloads:
+//   P0: CircuitBootstrapping (lvl02 ManyLUT blind rotation + parallel CPU subset KS/FFT)
+//   P1: HomMUXwoSE (lvl01 2x BR -> TRLWE)
+//   P2: Logic gates (strict FIFO binary + MUX via MixedGateBootstrapBatch)
+//   P3: RAM cell refreshes (BootstrapTLWE2TRLWEBatch, chunked while gates are active)
+//
+// All 4 job classes bypass StarPU task submission/completion round-trips and
+// publish IyokanStarpuTask::State::finished directly once host outputs are written.
 struct RamBootstrapJob {
     IyokanTRLWE* output;
     IyokanTLWE input;
     std::shared_ptr<IyokanStarpuTask::State> state;
-    ProfileClock::time_point queuedAt{ProfileClock::now()};
+    ProfileClock::time_point queuedAt{};
     ProfileClock::time_point launchedAt{};
     std::uint64_t criticalOperationId = 0;
     int criticalNodeId = -1;
     std::string criticalKind;
 };
 
-class RamBootstrapCudaPool {
+struct GateBootstrapJob {
+    IyokanBinaryGate gate;
+    IyokanTLWE* output;
+    const IyokanTLWE* first;
+    const IyokanTLWE* second;
+    const IyokanTLWE* third = nullptr;
+    std::shared_ptr<IyokanStarpuTask::State> state;
+    ProfileClock::time_point queuedAt{};
+    ProfileClock::time_point launchedAt{};
+    ProfileClock::time_point submittedAt{};
+    std::uint64_t criticalOperationId = 0;
+    int criticalNodeId = -1;
+    std::string criticalKind;
+};
+
+struct MuxWoSEJob {
+    IyokanTRLWE* output;
+    const IyokanTLWE* select;
+    const IyokanTLWE* whenTrue;
+    const IyokanTLWE* whenFalse;
+    std::shared_ptr<IyokanStarpuTask::State> state;
+    ProfileClock::time_point queuedAt{};
+    ProfileClock::time_point launchedAt{};
+    ProfileClock::time_point submittedAt{};
+    std::uint64_t criticalOperationId = 0;
+    int criticalNodeId = -1;
+    std::string criticalKind;
+};
+
+struct CircuitBootstrapJob {
+    IyokanTRGSWFFT* outputNormal;
+    IyokanTRGSWFFT* outputInverted;  // nullptr for Subset / SubsetInv
+    bool invertInput;
+    IyokanTLWE input;
+    const TFHEpp::EvalKey* evalKey;
+    std::shared_ptr<IyokanStarpuTask::State> state;
+    ProfileClock::time_point queuedAt{};
+    ProfileClock::time_point launchedAt{};
+    ProfileClock::time_point submittedAt{};
+    std::uint64_t criticalOperationId = 0;
+    int criticalNodeId = -1;
+    std::string criticalKind;
+};
+
+class UnifiedCudaPool {
 public:
-    std::shared_ptr<IyokanStarpuTask> submit(IyokanTRLWE& output,
-                                              const IyokanTLWE& input,
-                                              unsigned devices)
+    std::shared_ptr<IyokanStarpuTask> submitGate(
+        IyokanBinaryGate gate, IyokanTLWE* output,
+        const IyokanTLWE* first, const IyokanTLWE* second,
+        const IyokanTLWE* third, unsigned devices)
     {
-        return submitBatch({&output}, {input}, devices);
+        start(devices);
+        auto state = std::make_shared<IyokanStarpuTask::State>();
+        initializeCriticalState(state);
+        const auto now = ProfileClock::now();
+        GateBootstrapJob job{
+            gate, output, first, second, third, state,
+            now, {}, state->criticalQueuedAt,
+            state->criticalOperationId, state->criticalNodeId,
+            state->criticalKind};
+        if (iyokanRuntimeProfileEnabled())
+            gateProfileKindCounts[static_cast<size_t>(gate)].fetch_add(
+                1, std::memory_order_relaxed);
+        bool wakeAll = false;
+        {
+            std::lock_guard<std::mutex> lock(queueMutex_);
+            const size_t cost = (gate == IyokanBinaryGate::MUX) ? 2 : 1;
+            gateJobs_.push_back(std::move(job));
+            pendingGateBR_ += cost;
+            lastGateArrival_ = now;
+            if (iyokanRuntimeProfileEnabled())
+                updateMaximum(gateMaximumQueueDepth, gateJobs_.size());
+            wakeAll = (idleDevices_ > 1 && pendingGateBR_ > narrowGateLimitBR_);
+            updateFastReadyLocked();
+        }
+        if (wakeAll) ready_.notify_all();
+        else ready_.notify_one();
+        return std::shared_ptr<IyokanStarpuTask>(
+            new IyokanStarpuTask(std::move(state)));
     }
 
-    std::shared_ptr<IyokanStarpuTask> submitBatch(
+    std::shared_ptr<IyokanStarpuTask> submitMuxWoSE(
+        IyokanTRLWE& output, const IyokanTLWE& select,
+        const IyokanTLWE& whenTrue, const IyokanTLWE& whenFalse,
+        unsigned devices)
+    {
+        start(devices);
+        auto state = std::make_shared<IyokanStarpuTask::State>();
+        initializeCriticalState(state);
+        const auto now = ProfileClock::now();
+        MuxWoSEJob job{
+            &output, &select, &whenTrue, &whenFalse, state,
+            now, {}, state->criticalQueuedAt,
+            state->criticalOperationId, state->criticalNodeId,
+            state->criticalKind};
+        bool wakeAll = false;
+        {
+            std::lock_guard<std::mutex> lock(queueMutex_);
+            muxWoSEJobs_.push_back(std::move(job));
+            lastMuxWoSEArrival_ = now;
+            wakeAll = (idleDevices_ > 1 && muxWoSEJobs_.size() > narrowMuxWoSELimit_);
+            updateFastReadyLocked();
+        }
+        if (wakeAll) ready_.notify_all();
+        else ready_.notify_one();
+        return std::shared_ptr<IyokanStarpuTask>(
+            new IyokanStarpuTask(std::move(state)));
+    }
+
+    std::shared_ptr<IyokanStarpuTask> submitCircuitBootstrap(
+        IyokanTRGSWFFT* outputNormal, IyokanTRGSWFFT* outputInverted,
+        bool invertInput, const IyokanTLWE& input,
+        const TFHEpp::EvalKey& evalKey, unsigned devices)
+    {
+        start(devices);
+        ensureCBPostWorkers();
+        auto state = std::make_shared<IyokanStarpuTask::State>();
+        initializeCriticalState(state);
+        const auto now = ProfileClock::now();
+        CircuitBootstrapJob job{
+            outputNormal, outputInverted, invertInput, input, &evalKey, state,
+            now, {}, state->criticalQueuedAt,
+            state->criticalOperationId, state->criticalNodeId,
+            state->criticalKind};
+        bool wakeAll = false;
+        {
+            std::lock_guard<std::mutex> lock(queueMutex_);
+            cbJobs_.push_back(std::move(job));
+            lastCBArrival_ = now;
+            wakeAll = (idleDevices_ > 1 && cbJobs_.size() > narrowCBLimit_);
+            updateFastReadyLocked();
+        }
+        if (wakeAll) ready_.notify_all();
+        else ready_.notify_one();
+        return std::shared_ptr<IyokanStarpuTask>(
+            new IyokanStarpuTask(std::move(state)));
+    }
+
+    std::shared_ptr<IyokanStarpuTask> submitRam(
+        IyokanTRLWE& output, const IyokanTLWE& input, unsigned devices)
+    {
+        return submitRamBatch({&output}, {input}, devices);
+    }
+
+    std::shared_ptr<IyokanStarpuTask> submitRamBatch(
         const std::vector<IyokanTRLWE*>& outputs,
         const std::vector<IyokanTLWE>& inputs, unsigned devices)
     {
@@ -550,6 +691,7 @@ public:
         auto state = std::make_shared<IyokanStarpuTask::State>();
         state->remaining.store(outputs.size(), std::memory_order_relaxed);
         const auto now = ProfileClock::now();
+        bool wakeAll = false;
         {
             std::lock_guard<std::mutex> lock(queueMutex_);
             for (size_t i = 0; i < outputs.size(); ++i) {
@@ -561,105 +703,209 @@ public:
                     job.criticalNodeId = captureCriticalNodeId;
                     job.criticalKind = captureCriticalKind;
                 }
-                jobs_.push_back(std::move(job));
+                ramJobs_.push_back(std::move(job));
             }
-            lastArrival_ = now;
-            pendingCount_.store(jobs_.size(), std::memory_order_relaxed);
+            lastRamArrival_ = now;
             if (iyokanRuntimeProfileEnabled())
-                updateMaximum(ramMaximumQueueDepth, jobs_.size());
+                updateMaximum(ramMaximumQueueDepth, ramJobs_.size());
+            wakeAll = (idleDevices_ > 1 && ramJobs_.size() > narrowGateLimitBR_);
+            updateFastReadyLocked();
         }
-        if (outputs.size() >= 2)
-            ready_.notify_all();
-        else
-            ready_.notify_one();
+        if (wakeAll) ready_.notify_all();
+        else ready_.notify_one();
         return std::shared_ptr<IyokanStarpuTask>(
             new IyokanStarpuTask(std::move(state)));
     }
 
     void shutdown()
     {
-        if (dispatchers_.empty()) return;
-        {
-            std::lock_guard<std::mutex> lock(queueMutex_);
-            stopping_ = true;
+        if (!dispatchers_.empty()) {
+            {
+                std::lock_guard<std::mutex> lock(queueMutex_);
+                stopping_ = true;
+            }
+            ready_.notify_all();
+            for (auto& d : dispatchers_) d.join();
+            dispatchers_.clear();
+            deviceLanes_.clear();
         }
-        ready_.notify_all();
-        for (auto& dispatcher : dispatchers_) dispatcher.join();
-        dispatchers_.clear();
-        deviceLanes_.clear();
+        if (!cbPostWorkers_.empty()) {
+            {
+                std::lock_guard<std::mutex> lock(cbPostMutex_);
+                cbPostStopping_ = true;
+            }
+            cbPostReady_.notify_all();
+            for (auto& w : cbPostWorkers_) w.join();
+            cbPostWorkers_.clear();
+            {
+                std::lock_guard<std::mutex> lock(cbPostMutex_);
+                cbPostStopping_ = false;
+                cbPostQueue_.clear();
+            }
+        }
         {
             std::lock_guard<std::mutex> lock(queueMutex_);
             stopping_ = false;
-            jobs_.clear();
-            pendingCount_.store(0, std::memory_order_relaxed);
+            gateJobs_.clear();
+            ramJobs_.clear();
+            muxWoSEJobs_.clear();
+            cbJobs_.clear();
+            pendingGateBR_ = 0;
+            fastReady_.store(false, std::memory_order_relaxed);
             idleDevices_ = 0;
-            idleDevicesAtomic_.store(0, std::memory_order_relaxed);
         }
         devices_ = 0;
     }
 
 private:
-    static constexpr size_t l0Elems = TFHEpp::lvl0param::n + 1;
-    static constexpr size_t trlweElems =
+    static constexpr size_t l0Elems = P::n + 1;
+    static constexpr size_t trlwe1Elems =
         (TFHEpp::lvl1param::k + 1) * TFHEpp::lvl1param::n;
+    static constexpr size_t trgsw1Elems =
+        (TFHEpp::lvl1param::k + 1) * TFHEpp::lvl1param::l * trlwe1Elems;
+    static constexpr unsigned maxMuxWoSE_ = 128;
+    static constexpr unsigned maxCB_ = 64;
 
-    struct BatchSlot {
-        explicit BatchSlot(int cudaDevice, unsigned capacity)
-            : device(cudaDevice), capacity(capacity)
+    enum class SlotKind { None, CB, MuxWoSE, Gate, Ram };
+
+    struct CBPostItem {
+        CircuitBootstrapJob job;
+        TFHEpp::TRGSW<TFHEpp::lvl1param> trgsw;
+        cudaError_t status;
+        int device;
+        std::uintptr_t stream;
+        unsigned batchSize;
+    };
+
+    struct UnifiedSlot {
+        UnifiedSlot(int cudaDevice, unsigned maxGateOps, unsigned maxRamOps)
+            : device(cudaDevice), maxGateOps(maxGateOps), maxRamOps(maxRamOps)
         {
             cudaSetDevice(device);
+            const size_t gateInBytes = size_t(3 * maxGateOps) * l0Elems * sizeof(P::T);
+            const size_t gateOutBytes = size_t(maxGateOps) * l0Elems * sizeof(P::T);
+            const size_t gateOpsBytes = size_t(maxGateOps) * sizeof(cufhe::IndexedGateOp);
+            const size_t ramInBytes = size_t(maxRamOps) * l0Elems * sizeof(P::T);
+            const size_t ramOutBytes = size_t(maxRamOps) * trlwe1Elems * sizeof(TFHEpp::lvl1param::T);
+            const size_t muxInBytes = size_t(maxMuxWoSE_) * l0Elems * sizeof(P::T);
+            const size_t muxOutBytes = size_t(maxMuxWoSE_) * trlwe1Elems * sizeof(TFHEpp::lvl1param::T);
+            const size_t cbInBytes = size_t(maxCB_) * l0Elems * sizeof(P::T);
+            const size_t cbOutBytes = size_t(maxCB_) * trgsw1Elems * sizeof(TFHEpp::lvl1param::T);
+
             if (cudaEventCreateWithFlags(&completion, cudaEventDisableTiming) != cudaSuccess ||
-                cudaHostAlloc(reinterpret_cast<void**>(&inHost),
-                              capacity * l0Elems * sizeof(TFHEpp::lvl0param::T),
-                              cudaHostAllocPortable) != cudaSuccess ||
-                cudaHostAlloc(reinterpret_cast<void**>(&outHost),
-                              capacity * trlweElems * sizeof(TFHEpp::lvl1param::T),
-                              cudaHostAllocPortable) != cudaSuccess ||
-                cudaMalloc(reinterpret_cast<void**>(&inDev),
-                           capacity * l0Elems * sizeof(TFHEpp::lvl0param::T)) != cudaSuccess ||
-                cudaMalloc(reinterpret_cast<void**>(&outDev),
-                           capacity * trlweElems * sizeof(TFHEpp::lvl1param::T)) != cudaSuccess) {
+                cudaHostAlloc(reinterpret_cast<void**>(&gateInHost), gateInBytes, cudaHostAllocPortable) != cudaSuccess ||
+                cudaHostAlloc(reinterpret_cast<void**>(&gateOutHost), gateOutBytes, cudaHostAllocPortable) != cudaSuccess ||
+                cudaHostAlloc(reinterpret_cast<void**>(&gateOpsHost), gateOpsBytes, cudaHostAllocPortable) != cudaSuccess ||
+                cudaMalloc(reinterpret_cast<void**>(&gateInDev), gateInBytes) != cudaSuccess ||
+                cudaMalloc(reinterpret_cast<void**>(&gateOutDev), gateOutBytes) != cudaSuccess ||
+                cudaMalloc(reinterpret_cast<void**>(&gateOpsDev), gateOpsBytes) != cudaSuccess ||
+                cudaHostAlloc(reinterpret_cast<void**>(&ramInHost), ramInBytes, cudaHostAllocPortable) != cudaSuccess ||
+                cudaHostAlloc(reinterpret_cast<void**>(&ramOutHost), ramOutBytes, cudaHostAllocPortable) != cudaSuccess ||
+                cudaMalloc(reinterpret_cast<void**>(&ramInDev), ramInBytes) != cudaSuccess ||
+                cudaMalloc(reinterpret_cast<void**>(&ramOutDev), ramOutBytes) != cudaSuccess ||
+                cudaHostAlloc(reinterpret_cast<void**>(&muxSelHost), muxInBytes, cudaHostAllocPortable) != cudaSuccess ||
+                cudaHostAlloc(reinterpret_cast<void**>(&muxTHost), muxInBytes, cudaHostAllocPortable) != cudaSuccess ||
+                cudaHostAlloc(reinterpret_cast<void**>(&muxFHost), muxInBytes, cudaHostAllocPortable) != cudaSuccess ||
+                cudaHostAlloc(reinterpret_cast<void**>(&muxOutHost), muxOutBytes, cudaHostAllocPortable) != cudaSuccess ||
+                cudaMalloc(reinterpret_cast<void**>(&muxSelDev), muxInBytes) != cudaSuccess ||
+                cudaMalloc(reinterpret_cast<void**>(&muxTDev), muxInBytes) != cudaSuccess ||
+                cudaMalloc(reinterpret_cast<void**>(&muxFDev), muxInBytes) != cudaSuccess ||
+                cudaMalloc(reinterpret_cast<void**>(&muxOutDev), muxOutBytes) != cudaSuccess ||
+                cudaHostAlloc(reinterpret_cast<void**>(&cbInHost), cbInBytes, cudaHostAllocPortable) != cudaSuccess ||
+                cudaHostAlloc(reinterpret_cast<void**>(&cbOutHost), cbOutBytes, cudaHostAllocPortable) != cudaSuccess ||
+                cudaMalloc(reinterpret_cast<void**>(&cbInDev), cbInBytes) != cudaSuccess ||
+                cudaMalloc(reinterpret_cast<void**>(&cbOutDev), cbOutBytes) != cudaSuccess) {
                 cleanup();
-                throw std::runtime_error("Tangor could not allocate CUDA RAM batch slot");
+                throw std::runtime_error("Tangor could not allocate unified CUDA batch slot");
             }
-            jobs.reserve(capacity);
+            gateJobs.reserve(maxGateOps);
+            ramJobs.reserve(maxRamOps);
+            muxJobs.reserve(maxMuxWoSE_);
+            cbJobs.reserve(maxCB_);
         }
 
-        ~BatchSlot() { cleanup(); }
+        ~UnifiedSlot() { cleanup(); }
 
         void cleanup()
         {
             cudaSetDevice(device);
             if (completion != nullptr) cudaEventDestroy(completion);
-            if (inDev != nullptr) cudaFree(inDev);
-            if (outDev != nullptr) cudaFree(outDev);
-            if (inHost != nullptr) cudaFreeHost(inHost);
-            if (outHost != nullptr) cudaFreeHost(outHost);
+            if (gateInDev != nullptr) cudaFree(gateInDev);
+            if (gateOutDev != nullptr) cudaFree(gateOutDev);
+            if (gateOpsDev != nullptr) cudaFree(gateOpsDev);
+            if (gateInHost != nullptr) cudaFreeHost(gateInHost);
+            if (gateOutHost != nullptr) cudaFreeHost(gateOutHost);
+            if (gateOpsHost != nullptr) cudaFreeHost(gateOpsHost);
+            if (ramInDev != nullptr) cudaFree(ramInDev);
+            if (ramOutDev != nullptr) cudaFree(ramOutDev);
+            if (ramInHost != nullptr) cudaFreeHost(ramInHost);
+            if (ramOutHost != nullptr) cudaFreeHost(ramOutHost);
+            if (muxSelDev != nullptr) cudaFree(muxSelDev);
+            if (muxTDev != nullptr) cudaFree(muxTDev);
+            if (muxFDev != nullptr) cudaFree(muxFDev);
+            if (muxOutDev != nullptr) cudaFree(muxOutDev);
+            if (muxSelHost != nullptr) cudaFreeHost(muxSelHost);
+            if (muxTHost != nullptr) cudaFreeHost(muxTHost);
+            if (muxFHost != nullptr) cudaFreeHost(muxFHost);
+            if (muxOutHost != nullptr) cudaFreeHost(muxOutHost);
+            if (cbInDev != nullptr) cudaFree(cbInDev);
+            if (cbOutDev != nullptr) cudaFree(cbOutDev);
+            if (cbInHost != nullptr) cudaFreeHost(cbInHost);
+            if (cbOutHost != nullptr) cudaFreeHost(cbOutHost);
         }
 
         int device;
-        unsigned capacity;
+        unsigned maxGateOps;
+        unsigned maxRamOps;
+        SlotKind kind = SlotKind::None;
         cudaEvent_t completion = nullptr;
-        TFHEpp::lvl0param::T* inHost = nullptr;
-        TFHEpp::lvl1param::T* outHost = nullptr;
-        TFHEpp::lvl0param::T* inDev = nullptr;
-        TFHEpp::lvl1param::T* outDev = nullptr;
-        std::vector<RamBootstrapJob> jobs;
+
+        P::T* gateInHost = nullptr;
+        P::T* gateOutHost = nullptr;
+        cufhe::IndexedGateOp* gateOpsHost = nullptr;
+        P::T* gateInDev = nullptr;
+        P::T* gateOutDev = nullptr;
+        cufhe::IndexedGateOp* gateOpsDev = nullptr;
+        std::vector<GateBootstrapJob> gateJobs;
+        uint32_t numBinary = 0;
+        uint32_t numMux = 0;
+
+        P::T* ramInHost = nullptr;
+        TFHEpp::lvl1param::T* ramOutHost = nullptr;
+        P::T* ramInDev = nullptr;
+        TFHEpp::lvl1param::T* ramOutDev = nullptr;
+        std::vector<RamBootstrapJob> ramJobs;
+
+        P::T* muxSelHost = nullptr;
+        P::T* muxTHost = nullptr;
+        P::T* muxFHost = nullptr;
+        TFHEpp::lvl1param::T* muxOutHost = nullptr;
+        P::T* muxSelDev = nullptr;
+        P::T* muxTDev = nullptr;
+        P::T* muxFDev = nullptr;
+        TFHEpp::lvl1param::T* muxOutDev = nullptr;
+        std::vector<MuxWoSEJob> muxJobs;
+
+        P::T* cbInHost = nullptr;
+        TFHEpp::lvl1param::T* cbOutHost = nullptr;
+        P::T* cbInDev = nullptr;
+        TFHEpp::lvl1param::T* cbOutDev = nullptr;
+        std::vector<CircuitBootstrapJob> cbJobs;
     };
 
     struct DeviceLane {
-        explicit DeviceLane(int cudaDevice, unsigned capacity) : device(cudaDevice)
+        DeviceLane(int cudaDevice, unsigned maxGateOps, unsigned maxRamOps)
+            : device(cudaDevice)
         {
             cudaSetDevice(device);
-            int leastPriority = 0;
-            int greatestPriority = 0;
+            int leastPriority = 0, greatestPriority = 0;
             cudaDeviceGetStreamPriorityRange(&leastPriority, &greatestPriority);
-            if (cudaStreamCreateWithPriority(&stream, cudaStreamNonBlocking, leastPriority) != cudaSuccess) {
+            if (cudaStreamCreateWithPriority(&stream, cudaStreamNonBlocking, greatestPriority) != cudaSuccess) {
                 if (cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess)
-                    throw std::runtime_error("Tangor could not create CUDA RAM stream");
+                    throw std::runtime_error("Tangor could not create unified CUDA stream");
             }
-            slots[0] = std::make_unique<BatchSlot>(device, capacity);
-            slots[1] = std::make_unique<BatchSlot>(device, capacity);
+            slots[0] = std::make_unique<UnifiedSlot>(device, maxGateOps, maxRamOps);
+            slots[1] = std::make_unique<UnifiedSlot>(device, maxGateOps, maxRamOps);
         }
 
         ~DeviceLane()
@@ -672,8 +918,60 @@ private:
 
         int device;
         cudaStream_t stream = nullptr;
-        std::array<std::unique_ptr<BatchSlot>, 2> slots;
+        std::array<std::unique_ptr<UnifiedSlot>, 2> slots;
     };
+
+    void ensureCBPostWorkers()
+    {
+        std::lock_guard<std::mutex> lock(cbPostInitMutex_);
+        if (!cbPostWorkers_.empty()) return;
+        const unsigned n = std::max(2u, std::min(8u, std::thread::hardware_concurrency()));
+        cbPostWorkers_.reserve(n);
+        for (unsigned i = 0; i < n; ++i)
+            cbPostWorkers_.emplace_back([this] { runCBPostWorker(); });
+    }
+
+    void runCBPostWorker()
+    {
+        using targetP = TFHEpp::lvl1param;
+        for (;;) {
+            CBPostItem item;
+            {
+                std::unique_lock<std::mutex> lock(cbPostMutex_);
+                cbPostReady_.wait(lock, [&] {
+                    return cbPostStopping_ || !cbPostQueue_.empty();
+                });
+                if (cbPostStopping_ && cbPostQueue_.empty()) break;
+                item = std::move(cbPostQueue_.front());
+                cbPostQueue_.pop_front();
+            }
+            if (item.status == cudaSuccess) {
+                TFHEpp::ApplyFFT2trgsw<targetP>(*item.job.outputNormal, item.trgsw);
+                if (item.job.outputInverted != nullptr) {
+                    for (auto& row : item.trgsw)
+                        for (auto& poly : row)
+                            for (auto& coeff : poly) coeff = -coeff;
+                    TFHEpp::trgswhoneadd<targetP>(item.trgsw);
+                    TFHEpp::ApplyFFT2trgsw<targetP>(*item.job.outputInverted, item.trgsw);
+                }
+            } else {
+                item.job.state->error.store(static_cast<int>(item.status),
+                                            std::memory_order_release);
+            }
+            const auto finishedAt = ProfileClock::now();
+            if (iyokanRuntimeProfileEnabled())
+                recordIyokanRuntimeProfile(
+                    IyokanProfileKind::CircuitBootstrap,
+                    profileElapsed(item.job.launchedAt, finishedAt));
+            appendCriticalOperation(
+                item.job.criticalOperationId, item.job.criticalNodeId,
+                "cuda_cb",
+                item.job.criticalKind.empty() ? "circuit_bootstrap" : item.job.criticalKind,
+                item.job.queuedAt, item.job.launchedAt, finishedAt,
+                item.device, item.stream, item.batchSize, item.job.submittedAt);
+            item.job.state->finished.store(true, std::memory_order_release);
+        }
+    }
 
     void start(unsigned devices)
     {
@@ -681,33 +979,50 @@ private:
         if (!dispatchers_.empty()) {
             if (devices_ != devices)
                 throw std::runtime_error(
-                    "Tangor's CUDA RAM worker configuration changed at runtime");
+                    "Tangor's CUDA worker configuration changed at runtime");
             return;
         }
-
-        std::vector<unsigned> budgets(devices);
+        std::vector<unsigned> gateBudgets(devices);
+        std::vector<unsigned> ramBudgets(devices);
+        unsigned totalGateBudget = 0;
         unsigned totalSm = 0;
+        unsigned minSm = 108;
         for (unsigned d = 0; d < devices; ++d) {
             cudaDeviceProp properties{};
             if (cudaGetDeviceProperties(&properties, static_cast<int>(d)) != cudaSuccess)
                 throw std::runtime_error("Tangor could not inspect a CUDA device");
-            budgets[d] = static_cast<unsigned>(properties.multiProcessorCount);
-            totalSm += budgets[d];
+            const unsigned sm = static_cast<unsigned>(properties.multiProcessorCount);
+            gateBudgets[d] = 2u * sm;
+            ramBudgets[d] = sm;
+            totalGateBudget += gateBudgets[d];
+            totalSm += sm;
+            if (sm < minSm) minSm = sm;
         }
-        maxBatch_ = parsePositiveEnvOrDefault("TANGOR_RAM_CUDA_BATCH_SIZE", 512);
-        preQueueMin_ = std::min<unsigned>(maxBatch_, 216u);
-        coalesceGapUs_ = parseNonNegativeEnvOrDefault("TANGOR_RAM_CUDA_COALESCE_US", 30);
-        coalesceMaxUs_ = coalesceGapUs_ * 4;
+        maxGateBatchBR_ = parsePositiveEnvOrDefault("TANGOR_CUDA_BATCH_MAX_BR", 432);
+        preQueueMinBR_ = std::min<unsigned>(maxGateBatchBR_, 216u);
+        gateCoalesceGapUs_ = parseNonNegativeEnvOrDefault("TANGOR_CUDA_BATCH_COALESCE_US", 0);
+        gateCoalesceMaxUs_ = parseNonNegativeEnvOrDefault(
+            "TANGOR_CUDA_BATCH_COALESCE_MAX_US",
+            std::max(gateCoalesceGapUs_ * 4, 160u));
+        maxRamBatch_ = parsePositiveEnvOrDefault("TANGOR_RAM_CUDA_BATCH_SIZE",
+                                                 2u * minSm);
+        ramActiveChunk_ = std::min<unsigned>(maxRamBatch_, 2u * minSm);
+        narrowGateLimitBR_ = parsePositiveEnvOrDefault("TANGOR_CUDA_NARROW_BR", 4);
+        narrowMuxWoSELimit_ = 2;
+        narrowCBLimit_ = 4;
+
         devices_ = devices;
         idleDevices_ = devices;
-        idleDevicesAtomic_.store(devices, std::memory_order_relaxed);
         {
             std::lock_guard<std::mutex> profileLock(criticalProfileMutex);
-            criticalRamBlockBudgets = budgets;
+            criticalGateBlockBudgets = gateBudgets;
+            criticalRamBlockBudgets = ramBudgets;
         }
         deviceLanes_.reserve(devices);
         for (unsigned d = 0; d < devices; ++d)
-            deviceLanes_.emplace_back(std::make_unique<DeviceLane>(static_cast<int>(d), maxBatch_));
+            deviceLanes_.emplace_back(std::make_unique<DeviceLane>(
+                static_cast<int>(d), maxGateBatchBR_, maxRamBatch_));
+        gateProfileSlots.store(totalGateBudget, std::memory_order_relaxed);
         ramProfileSlots.store(totalSm, std::memory_order_relaxed);
         dispatchers_.reserve(devices);
         for (unsigned d = 0; d < devices; ++d)
@@ -717,62 +1032,374 @@ private:
             });
     }
 
-    void finish(DeviceLane& lane, BatchSlot& slot, cudaError_t status)
+    bool hasAnyWorkLocked() const
+    {
+        return !cbJobs_.empty() || !muxWoSEJobs_.empty() ||
+               !gateJobs_.empty() || !ramJobs_.empty();
+    }
+
+    void updateFastReadyLocked()
+    {
+        const bool ready = !cbJobs_.empty() || !muxWoSEJobs_.empty() ||
+                           pendingGateBR_ >= preQueueMinBR_ ||
+                           (gateJobs_.empty() && ramJobs_.size() >= ramActiveChunk_);
+        fastReady_.store(ready, std::memory_order_relaxed);
+    }
+
+    // Pull highest-priority batch into `slot`. Returns true if work was pulled.
+    // Must be called with queueMutex_ held.
+    bool pullHighestPriorityLocked(UnifiedSlot& slot, unsigned idle, bool immediateOnly)
+    {
+        if (!cbJobs_.empty()) {
+            const size_t total = cbJobs_.size();
+            size_t take = total;
+            if (idle > 1 && total > narrowCBLimit_)
+                take = (total + idle - 1) / idle;
+            if (take > maxCB_) take = maxCB_;
+            for (size_t i = 0; i < take; ++i) {
+                slot.cbJobs.push_back(std::move(cbJobs_.front()));
+                cbJobs_.pop_front();
+            }
+            slot.kind = SlotKind::CB;
+            updateFastReadyLocked();
+            return true;
+        }
+        if (!muxWoSEJobs_.empty()) {
+            const size_t total = muxWoSEJobs_.size();
+            size_t take = total;
+            if (idle > 1 && total > narrowMuxWoSELimit_)
+                take = (total + idle - 1) / idle;
+            if (take > maxMuxWoSE_) take = maxMuxWoSE_;
+            for (size_t i = 0; i < take; ++i) {
+                slot.muxJobs.push_back(std::move(muxWoSEJobs_.front()));
+                muxWoSEJobs_.pop_front();
+            }
+            slot.kind = SlotKind::MuxWoSE;
+            updateFastReadyLocked();
+            return true;
+        }
+        if (!gateJobs_.empty()) {
+            if (immediateOnly && pendingGateBR_ < preQueueMinBR_)
+                return false;
+            const size_t totalBR = pendingGateBR_;
+            size_t budgetBR = maxGateBatchBR_;
+            // Keep narrow waves (<= 1 8-CTA cooperative wave) on a single GPU to
+            // avoid splitting small bursts across GPUs and straggler variance.
+            if (idle > 1 && totalBR > narrowGateLimitBR_) {
+                const size_t fairShare = (totalBR + idle - 1) / idle;
+                budgetBR = std::min<size_t>(budgetBR, fairShare);
+            }
+            size_t usedBR = 0;
+            uint32_t takenBin = 0;
+            uint32_t takenMux = 0;
+            while (!gateJobs_.empty()) {
+                const bool isMux = (gateJobs_.front().gate == IyokanBinaryGate::MUX);
+                const size_t cost = isMux ? 2 : 1;
+                if (usedBR + cost > budgetBR && (takenBin + takenMux) > 0)
+                    break;
+                slot.gateJobs.push_back(std::move(gateJobs_.front()));
+                gateJobs_.pop_front();
+                pendingGateBR_ -= cost;
+                usedBR += cost;
+                if (isMux) ++takenMux;
+                else ++takenBin;
+            }
+            if (takenBin > 0 && takenMux > 0) {
+                std::stable_partition(
+                    slot.gateJobs.begin(), slot.gateJobs.end(),
+                    [](const GateBootstrapJob& j) {
+                        return j.gate != IyokanBinaryGate::MUX;
+                    });
+            }
+            slot.numBinary = takenBin;
+            slot.numMux = takenMux;
+            slot.kind = SlotKind::Gate;
+            updateFastReadyLocked();
+            return true;
+        }
+        if (!ramJobs_.empty()) {
+            const auto now = ProfileClock::now();
+            const bool gatesRecentlyActive =
+                (lastGateArrival_ != ProfileClock::time_point{}) &&
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    now - lastGateArrival_).count() < 2;
+            const size_t cap = gatesRecentlyActive ? ramActiveChunk_ : maxRamBatch_;
+            if (immediateOnly && ramJobs_.size() < ramActiveChunk_)
+                return false;
+            const size_t total = ramJobs_.size();
+            size_t take = total;
+            if (idle > 1 && total > narrowGateLimitBR_)
+                take = (total + idle - 1) / idle;
+            if (take > cap) take = cap;
+            for (size_t i = 0; i < take; ++i) {
+                slot.ramJobs.push_back(std::move(ramJobs_.front()));
+                ramJobs_.pop_front();
+            }
+            slot.kind = SlotKind::Ram;
+            updateFastReadyLocked();
+            return true;
+        }
+        return false;
+    }
+
+    void finish(DeviceLane& lane, UnifiedSlot& slot, cudaError_t status)
     {
         const auto finishedAt = ProfileClock::now();
-        const unsigned batchSize = static_cast<unsigned>(slot.jobs.size());
-        for (size_t i = 0; i < slot.jobs.size(); ++i) {
-            auto& job = slot.jobs[i];
-            if (iyokanRuntimeProfileEnabled())
-                recordIyokanRuntimeProfile(
-                    IyokanProfileKind::CudaRamService,
-                    profileElapsed(job.launchedAt, finishedAt));
-            appendCriticalOperation(
-                job.criticalOperationId, job.criticalNodeId, "cuda_ram",
-                job.criticalKind.empty() ? "ram_bootstrap" : job.criticalKind,
-                job.queuedAt, job.launchedAt, finishedAt, lane.device,
-                reinterpret_cast<std::uintptr_t>(lane.stream), batchSize);
-            if (status == cudaSuccess) {
-                const auto* src = slot.outHost + i * trlweElems;
-                std::copy_n(src, TFHEpp::lvl1param::n, (*job.output)[0].begin());
-                std::copy_n(src + TFHEpp::lvl1param::n, TFHEpp::lvl1param::n,
-                            (*job.output)[1].begin());
-            } else {
-                job.state->error.store(static_cast<int>(status),
-                                       std::memory_order_release);
-            }
-            if (job.state->remaining.fetch_sub(1, std::memory_order_acq_rel) == 1)
+        switch (slot.kind) {
+        case SlotKind::Gate: {
+            const unsigned batchSize = static_cast<unsigned>(slot.gateJobs.size());
+            for (size_t i = 0; i < slot.gateJobs.size(); ++i) {
+                auto& job = slot.gateJobs[i];
+                if (iyokanRuntimeProfileEnabled()) {
+                    const std::uint64_t serviceNs = profileElapsed(job.launchedAt, finishedAt);
+                    recordIyokanRuntimeProfile(IyokanProfileKind::CudaGateService, serviceNs);
+                    gateProfileKindServiceNanoseconds[static_cast<size_t>(job.gate)]
+                        .fetch_add(serviceNs, std::memory_order_relaxed);
+                }
+                appendCriticalOperation(
+                    job.criticalOperationId, job.criticalNodeId, "cuda_gate",
+                    gateProfileName(job.gate), job.queuedAt, job.launchedAt,
+                    finishedAt, lane.device,
+                    reinterpret_cast<std::uintptr_t>(lane.stream),
+                    batchSize, job.submittedAt);
+                if (status == cudaSuccess) {
+                    std::copy_n(slot.gateOutHost + i * l0Elems, l0Elems,
+                                job.output->begin());
+                } else {
+                    job.state->error.store(static_cast<int>(status),
+                                           std::memory_order_release);
+                }
                 job.state->finished.store(true, std::memory_order_release);
+            }
+            slot.gateJobs.clear();
+            slot.numBinary = 0;
+            slot.numMux = 0;
+            break;
         }
-        slot.jobs.clear();
+        case SlotKind::Ram: {
+            const unsigned batchSize = static_cast<unsigned>(slot.ramJobs.size());
+            for (size_t i = 0; i < slot.ramJobs.size(); ++i) {
+                auto& job = slot.ramJobs[i];
+                if (iyokanRuntimeProfileEnabled())
+                    recordIyokanRuntimeProfile(
+                        IyokanProfileKind::CudaRamService,
+                        profileElapsed(job.launchedAt, finishedAt));
+                appendCriticalOperation(
+                    job.criticalOperationId, job.criticalNodeId, "cuda_ram",
+                    job.criticalKind.empty() ? "ram_bootstrap" : job.criticalKind,
+                    job.queuedAt, job.launchedAt, finishedAt, lane.device,
+                    reinterpret_cast<std::uintptr_t>(lane.stream), batchSize);
+                if (status == cudaSuccess) {
+                    const auto* src = slot.ramOutHost + i * trlwe1Elems;
+                    std::copy_n(src, TFHEpp::lvl1param::n, (*job.output)[0].begin());
+                    std::copy_n(src + TFHEpp::lvl1param::n, TFHEpp::lvl1param::n,
+                                (*job.output)[1].begin());
+                } else {
+                    job.state->error.store(static_cast<int>(status),
+                                           std::memory_order_release);
+                }
+                if (job.state->remaining.fetch_sub(1, std::memory_order_acq_rel) == 1)
+                    job.state->finished.store(true, std::memory_order_release);
+            }
+            slot.ramJobs.clear();
+            break;
+        }
+        case SlotKind::MuxWoSE: {
+            const unsigned batchSize = static_cast<unsigned>(slot.muxJobs.size());
+            for (size_t i = 0; i < slot.muxJobs.size(); ++i) {
+                auto& job = slot.muxJobs[i];
+                if (iyokanRuntimeProfileEnabled())
+                    recordIyokanRuntimeProfile(
+                        IyokanProfileKind::MuxWoSE,
+                        profileElapsed(job.launchedAt, finishedAt));
+                appendCriticalOperation(
+                    job.criticalOperationId, job.criticalNodeId, "cuda_muxwose",
+                    job.criticalKind.empty() ? "mux_wose" : job.criticalKind,
+                    job.queuedAt, job.launchedAt, finishedAt, lane.device,
+                    reinterpret_cast<std::uintptr_t>(lane.stream),
+                    batchSize, job.submittedAt);
+                if (status == cudaSuccess) {
+                    const auto* src = slot.muxOutHost + i * trlwe1Elems;
+                    std::copy_n(src, TFHEpp::lvl1param::n, (*job.output)[0].begin());
+                    std::copy_n(src + TFHEpp::lvl1param::n, TFHEpp::lvl1param::n,
+                                (*job.output)[1].begin());
+                } else {
+                    job.state->error.store(static_cast<int>(status),
+                                           std::memory_order_release);
+                }
+                job.state->finished.store(true, std::memory_order_release);
+            }
+            slot.muxJobs.clear();
+            break;
+        }
+        case SlotKind::CB: {
+            const unsigned batchSize = static_cast<unsigned>(slot.cbJobs.size());
+            const auto streamId = reinterpret_cast<std::uintptr_t>(lane.stream);
+            {
+                std::lock_guard<std::mutex> lock(cbPostMutex_);
+                for (size_t i = 0; i < slot.cbJobs.size(); ++i) {
+                    CBPostItem item;
+                    item.job = std::move(slot.cbJobs[i]);
+                    item.status = status;
+                    item.device = lane.device;
+                    item.stream = streamId;
+                    item.batchSize = batchSize;
+                    if (status == cudaSuccess) {
+                        const auto* src = slot.cbOutHost + i * trgsw1Elems;
+                        constexpr size_t rows = (TFHEpp::lvl1param::k + 1) * TFHEpp::lvl1param::l;
+                        for (size_t r = 0; r < rows; ++r) {
+                            const auto* rowSrc = src + r * trlwe1Elems;
+                            std::copy_n(rowSrc, TFHEpp::lvl1param::n,
+                                        item.trgsw[r][0].begin());
+                            std::copy_n(rowSrc + TFHEpp::lvl1param::n,
+                                        TFHEpp::lvl1param::n,
+                                        item.trgsw[r][1].begin());
+                        }
+                    }
+                    cbPostQueue_.push_back(std::move(item));
+                }
+            }
+            cbPostReady_.notify_all();
+            slot.cbJobs.clear();
+            break;
+        }
+        case SlotKind::None:
+            break;
+        }
+        slot.kind = SlotKind::None;
     }
 
-    bool launch(DeviceLane& lane, BatchSlot& slot)
+    bool launch(DeviceLane& lane, UnifiedSlot& slot)
     {
         const auto launchedAt = ProfileClock::now();
-        const size_t count = slot.jobs.size();
-        for (size_t i = 0; i < count; ++i) {
-            auto& job = slot.jobs[i];
-            job.launchedAt = launchedAt;
-            if (iyokanRuntimeProfileEnabled())
-                recordIyokanRuntimeProfile(
-                    IyokanProfileKind::CudaRamQueue,
-                    profileElapsed(job.queuedAt, launchedAt));
-            std::copy(job.input.begin(), job.input.end(),
-                      slot.inHost + i * l0Elems);
+        switch (slot.kind) {
+        case SlotKind::Gate: {
+            const uint32_t totalOps = slot.numBinary + slot.numMux;
+            uint32_t inCount = 0;
+            for (uint32_t i = 0; i < totalOps; ++i) {
+                auto& job = slot.gateJobs[i];
+                job.launchedAt = launchedAt;
+                if (iyokanRuntimeProfileEnabled())
+                    recordIyokanRuntimeProfile(
+                        IyokanProfileKind::CudaGateQueue,
+                        profileElapsed(job.queuedAt, launchedAt));
+                const uint32_t idx0 = inCount++;
+                std::copy(job.first->begin(), job.first->end(),
+                          slot.gateInHost + size_t(idx0) * l0Elems);
+                const uint32_t idx1 = inCount++;
+                std::copy(job.second->begin(), job.second->end(),
+                          slot.gateInHost + size_t(idx1) * l0Elems);
+                uint32_t idx2 = 0;
+                if (job.third != nullptr) {
+                    idx2 = inCount++;
+                    std::copy(job.third->begin(), job.third->end(),
+                              slot.gateInHost + size_t(idx2) * l0Elems);
+                }
+                slot.gateOpsHost[i] = {
+                    i, idx0, idx1, idx2,
+                    static_cast<uint8_t>(toCufheGateKind(job.gate)), {0, 0, 0}};
+            }
+            CriticalCuptiCorrelation correlation(
+                slot.gateJobs.empty() ? 0 : slot.gateJobs.front().criticalOperationId);
+            cudaMemcpyAsync(slot.gateInDev, slot.gateInHost,
+                            size_t(inCount) * l0Elems * sizeof(P::T),
+                            cudaMemcpyHostToDevice, lane.stream);
+            cudaMemcpyAsync(slot.gateOpsDev, slot.gateOpsHost,
+                            size_t(totalOps) * sizeof(cufhe::IndexedGateOp),
+                            cudaMemcpyHostToDevice, lane.stream);
+            cufhe::MixedGateBootstrapBatch<TFHEpp::lvl01param,
+                                           TFHEpp::lvl1param::μ,
+                                           TFHEpp::lvl10param>(
+                slot.gateOutDev, l0Elems, slot.gateInDev, l0Elems,
+                slot.gateOpsDev, slot.numBinary, slot.numMux,
+                lane.stream, lane.device);
+            cudaMemcpyAsync(slot.gateOutHost, slot.gateOutDev,
+                            size_t(totalOps) * l0Elems * sizeof(P::T),
+                            cudaMemcpyDeviceToHost, lane.stream);
+            break;
         }
-        CriticalCuptiCorrelation correlation(
-            slot.jobs.empty() ? 0 : slot.jobs.front().criticalOperationId);
-        cudaMemcpyAsync(slot.inDev, slot.inHost,
-                        count * l0Elems * sizeof(TFHEpp::lvl0param::T),
-                        cudaMemcpyHostToDevice, lane.stream);
-        cufhe::BootstrapTLWE2TRLWEBatch(
-            slot.outDev, trlweElems, slot.inDev, l0Elems,
-            TFHEpp::lvl1param::μ, static_cast<uint32_t>(count),
-            lane.stream, lane.device);
-        cudaMemcpyAsync(slot.outHost, slot.outDev,
-                        count * trlweElems * sizeof(TFHEpp::lvl1param::T),
-                        cudaMemcpyDeviceToHost, lane.stream);
+        case SlotKind::Ram: {
+            const size_t count = slot.ramJobs.size();
+            for (size_t i = 0; i < count; ++i) {
+                auto& job = slot.ramJobs[i];
+                job.launchedAt = launchedAt;
+                if (iyokanRuntimeProfileEnabled())
+                    recordIyokanRuntimeProfile(
+                        IyokanProfileKind::CudaRamQueue,
+                        profileElapsed(job.queuedAt, launchedAt));
+                std::copy(job.input.begin(), job.input.end(),
+                          slot.ramInHost + i * l0Elems);
+            }
+            CriticalCuptiCorrelation correlation(
+                slot.ramJobs.empty() ? 0 : slot.ramJobs.front().criticalOperationId);
+            cudaMemcpyAsync(slot.ramInDev, slot.ramInHost,
+                            count * l0Elems * sizeof(P::T),
+                            cudaMemcpyHostToDevice, lane.stream);
+            cufhe::BootstrapTLWE2TRLWEBatch(
+                slot.ramOutDev, trlwe1Elems, slot.ramInDev, l0Elems,
+                TFHEpp::lvl1param::μ, static_cast<uint32_t>(count),
+                lane.stream, lane.device);
+            cudaMemcpyAsync(slot.ramOutHost, slot.ramOutDev,
+                            count * trlwe1Elems * sizeof(TFHEpp::lvl1param::T),
+                            cudaMemcpyDeviceToHost, lane.stream);
+            break;
+        }
+        case SlotKind::MuxWoSE: {
+            const size_t count = slot.muxJobs.size();
+            for (size_t i = 0; i < count; ++i) {
+                auto& job = slot.muxJobs[i];
+                job.launchedAt = launchedAt;
+                std::copy(job.select->begin(), job.select->end(),
+                          slot.muxSelHost + i * l0Elems);
+                std::copy(job.whenTrue->begin(), job.whenTrue->end(),
+                          slot.muxTHost + i * l0Elems);
+                std::copy(job.whenFalse->begin(), job.whenFalse->end(),
+                          slot.muxFHost + i * l0Elems);
+            }
+            CriticalCuptiCorrelation correlation(
+                slot.muxJobs.empty() ? 0 : slot.muxJobs.front().criticalOperationId);
+            const size_t inBytes = count * l0Elems * sizeof(P::T);
+            cudaMemcpyAsync(slot.muxSelDev, slot.muxSelHost, inBytes, cudaMemcpyHostToDevice, lane.stream);
+            cudaMemcpyAsync(slot.muxTDev, slot.muxTHost, inBytes, cudaMemcpyHostToDevice, lane.stream);
+            cudaMemcpyAsync(slot.muxFDev, slot.muxFHost, inBytes, cudaMemcpyHostToDevice, lane.stream);
+            cufhe::MuxWoSEBootstrapBatch(
+                slot.muxOutDev, trlwe1Elems, slot.muxSelDev, l0Elems,
+                slot.muxTDev, l0Elems, slot.muxFDev, l0Elems,
+                static_cast<uint32_t>(count), lane.stream, lane.device);
+            cudaMemcpyAsync(slot.muxOutHost, slot.muxOutDev,
+                            count * trlwe1Elems * sizeof(TFHEpp::lvl1param::T),
+                            cudaMemcpyDeviceToHost, lane.stream);
+            break;
+        }
+        case SlotKind::CB: {
+            const size_t count = slot.cbJobs.size();
+            for (size_t i = 0; i < count; ++i) {
+                auto& job = slot.cbJobs[i];
+                job.launchedAt = launchedAt;
+                auto* dst = slot.cbInHost + i * l0Elems;
+                if (job.invertInput) {
+                    for (size_t j = 0; j < l0Elems; ++j)
+                        dst[j] = static_cast<P::T>(-job.input[j]);
+                } else {
+                    std::copy(job.input.begin(), job.input.end(), dst);
+                }
+            }
+            CriticalCuptiCorrelation correlation(
+                slot.cbJobs.empty() ? 0 : slot.cbJobs.front().criticalOperationId);
+            cudaMemcpyAsync(slot.cbInDev, slot.cbInHost,
+                            count * l0Elems * sizeof(P::T),
+                            cudaMemcpyHostToDevice, lane.stream);
+            cufhe::CircuitBootstrappingSubsetBatch(
+                slot.cbOutDev, trgsw1Elems, slot.cbInDev, l0Elems,
+                static_cast<uint32_t>(count), lane.stream, lane.device);
+            cudaMemcpyAsync(slot.cbOutHost, slot.cbOutDev,
+                            count * trgsw1Elems * sizeof(TFHEpp::lvl1param::T),
+                            cudaMemcpyDeviceToHost, lane.stream);
+            break;
+        }
+        case SlotKind::None:
+            return false;
+        }
         const cudaError_t status = cudaEventRecord(slot.completion, lane.stream);
         if (status != cudaSuccess) {
             finish(lane, slot, status);
@@ -788,7 +1415,7 @@ private:
 
         for (;;) {
             if (activeIdx >= 0) {
-                BatchSlot& doneSlot = *lane.slots[static_cast<size_t>(activeIdx)];
+                UnifiedSlot& doneSlot = *lane.slots[static_cast<size_t>(activeIdx)];
                 cudaError_t doneStatus = cudaSuccess;
                 for (unsigned spins = 0;; ++spins) {
                     doneStatus = cudaEventQuery(doneSlot.completion);
@@ -799,31 +1426,18 @@ private:
                         std::this_thread::sleep_for(std::chrono::microseconds(5));
                 }
 
-                // If another full wave is already queued, launch it immediately on the
-                // alternate slot before unpacking the finished slot so CPU unpack
-                // overlaps with the GPU executing the new batch.
+                // Overlap CPU unpack of doneSlot with GPU execution of the next batch
+                // whenever high-priority work or a full wave is already queued.
                 int nextIdx = -1;
-                if (pendingCount_.load(std::memory_order_relaxed) >= preQueueMin_) {
+                if (fastReady_.load(std::memory_order_relaxed)) {
                     const int altIdx = 1 - activeIdx;
-                    BatchSlot& altSlot = *lane.slots[static_cast<size_t>(altIdx)];
+                    UnifiedSlot& altSlot = *lane.slots[static_cast<size_t>(altIdx)];
                     bool gotWork = false;
                     bool moreWork = false;
                     {
                         std::lock_guard<std::mutex> lock(queueMutex_);
-                        if (jobs_.size() >= preQueueMin_) {
-                            const unsigned idle = std::max(1u, idleDevices_ + 1u);
-                            size_t take = jobs_.size();
-                            if (idle > 1 && take >= 2)
-                                take = (take + idle - 1) / idle;
-                            if (take > maxBatch_) take = maxBatch_;
-                            for (size_t i = 0; i < take; ++i) {
-                                altSlot.jobs.push_back(std::move(jobs_.front()));
-                                jobs_.pop_front();
-                            }
-                            pendingCount_.store(jobs_.size(), std::memory_order_relaxed);
-                            gotWork = true;
-                            moreWork = !jobs_.empty();
-                        }
+                        gotWork = pullHighestPriorityLocked(altSlot, idleDevices_ + 1u, true);
+                        moreWork = hasAnyWorkLocked();
                     }
                     if (gotWork) {
                         if (moreWork) ready_.notify_one();
@@ -838,538 +1452,76 @@ private:
                 {
                     std::lock_guard<std::mutex> lock(queueMutex_);
                     ++idleDevices_;
-                    idleDevicesAtomic_.store(idleDevices_, std::memory_order_relaxed);
                 }
             }
 
-            // Device is idle: wait for jobs and coalesce narrow bursts.
-            BatchSlot& slot = *lane.slots[0];
+            UnifiedSlot& slot = *lane.slots[0];
             {
                 std::unique_lock<std::mutex> lock(queueMutex_);
-                ready_.wait(lock, [&] { return stopping_ || !jobs_.empty(); });
-                if (stopping_ && jobs_.empty()) break;
+                ready_.wait(lock, [&] { return stopping_ || hasAnyWorkLocked(); });
+                if (stopping_ && !hasAnyWorkLocked()) break;
 
-                if (coalesceGapUs_ > 0 && jobs_.size() < size_t(maxBatch_) * std::max(1u, idleDevices_)) {
+                // Adaptive short coalescing per priority class.
+                const unsigned idle = std::max(1u, idleDevices_);
+                if (!cbJobs_.empty()) {
                     const auto waitStart = ProfileClock::now();
-                    while (!stopping_ &&
-                           jobs_.size() < size_t(maxBatch_) * std::max(1u, idleDevices_)) {
+                    while (!stopping_ && cbJobs_.size() < size_t(narrowCBLimit_) * idle) {
                         const auto now = ProfileClock::now();
                         const auto sinceLast = std::chrono::duration_cast<std::chrono::microseconds>(
-                            now - lastArrival_).count();
+                            now - lastCBArrival_).count();
                         const auto totalWait = std::chrono::duration_cast<std::chrono::microseconds>(
                             now - waitStart).count();
-                        if (sinceLast >= coalesceGapUs_ || totalWait >= coalesceMaxUs_)
-                            break;
-                        const auto rem = std::min<long>(
-                            coalesceGapUs_ - sinceLast, coalesceMaxUs_ - totalWait);
-                        ready_.wait_for(lock, std::chrono::microseconds(std::max<long>(1, rem)));
+                        if (sinceLast >= 20 || totalWait >= 60) break;
+                        ready_.wait_for(lock, std::chrono::microseconds(std::max<long>(1, 20 - sinceLast)));
                     }
-                }
-                if (jobs_.empty()) continue;
-
-                const unsigned idle = std::max(1u, idleDevices_);
-                size_t take = jobs_.size();
-                if (idle > 1 && take >= 2)
-                    take = (take + idle - 1) / idle;
-                if (take > maxBatch_) take = maxBatch_;
-                for (size_t i = 0; i < take; ++i) {
-                    slot.jobs.push_back(std::move(jobs_.front()));
-                    jobs_.pop_front();
-                }
-                pendingCount_.store(jobs_.size(), std::memory_order_relaxed);
-                --idleDevices_;
-                idleDevicesAtomic_.store(idleDevices_, std::memory_order_relaxed);
-                const bool moreWork = !jobs_.empty();
-                lock.unlock();
-                if (moreWork) ready_.notify_one();
-            }
-
-            if (launch(lane, slot)) {
-                activeIdx = 0;
-            } else {
-                std::lock_guard<std::mutex> lock(queueMutex_);
-                ++idleDevices_;
-                idleDevicesAtomic_.store(idleDevices_, std::memory_order_relaxed);
-            }
-        }
-    }
-
-    std::mutex mutex_;
-    std::mutex queueMutex_;
-    std::condition_variable ready_;
-    std::deque<RamBootstrapJob> jobs_;
-    std::atomic_size_t pendingCount_{0};
-    ProfileClock::time_point lastArrival_{};
-    std::vector<std::unique_ptr<DeviceLane>> deviceLanes_;
-    std::vector<std::thread> dispatchers_;
-    bool stopping_ = false;
-    unsigned devices_ = 0;
-    unsigned idleDevices_ = 0;
-    std::atomic_uint idleDevicesAtomic_{0};
-    unsigned maxBatch_ = 512;
-    unsigned preQueueMin_ = 216;
-    unsigned coalesceGapUs_ = 30;
-    unsigned coalesceMaxUs_ = 120;
-};
-
-RamBootstrapCudaPool ramBootstrapCudaPool;
-
-// Batched, load-balanced multi-GPU gate pool using cuFHEpp's MixedGateBootstrapBatch.
-// Combines heterogeneous binary gates and MUX/NMUX gates into a single grid launch
-// per GPU (cooperative 8/4-CTA for narrow waves, 1x for medium binary waves, and
-// Batch2x 2-BR-per-CTA BSK reuse for wide waves and MUX gates), with batched StarPU
-// end-dependency completion releases and low-latency polling.
-struct GateBootstrapJob {
-    IyokanBinaryGate gate;
-    IyokanTLWE* output;
-    const IyokanTLWE* first;
-    const IyokanTLWE* second;
-    const IyokanTLWE* third = nullptr;
-    starpu_task* task;
-    std::shared_ptr<IyokanStarpuTask::State> state;
-    ProfileClock::time_point queuedAt{};
-    ProfileClock::time_point launchedAt{};
-    ProfileClock::time_point submittedAt{};
-    std::uint64_t criticalOperationId = 0;
-    int criticalNodeId = -1;
-    std::string criticalKind;
-};
-
-struct GateBootstrapBatchCompletion {
-    std::vector<starpu_task*> tasks;
-};
-
-void releaseGateBootstrapBatchTask(void*[], void* argument)
-{
-    std::unique_ptr<GateBootstrapBatchCompletion> completion(
-        static_cast<GateBootstrapBatchCompletion*>(argument));
-    for (starpu_task* task : completion->tasks)
-        starpu_task_end_dep_release(task);
-}
-
-starpu_codelet gateBootstrapCompletionCodelet = [] {
-    starpu_codelet codelet{};
-    codelet.where = STARPU_CPU;
-    codelet.cpu_funcs[0] = releaseGateBootstrapBatchTask;
-    codelet.cpu_funcs_name[0] = "IyokanCudaGatePoolBatchCompletion";
-    codelet.nbuffers = 0;
-    return codelet;
-}();
-
-class GateBootstrapCudaPool {
-public:
-    void prepare(unsigned devices)
-    {
-        start(devices);
-    }
-
-    void enqueue(GateBootstrapJob job)
-    {
-        const auto now = ProfileClock::now();
-        job.queuedAt = now;
-        if (iyokanRuntimeProfileEnabled())
-            gateProfileKindCounts[static_cast<size_t>(job.gate)].fetch_add(
-                1, std::memory_order_relaxed);
-        bool wakeAll = false;
-        {
-            std::lock_guard<std::mutex> lock(queueMutex_);
-            const size_t brCost = (job.gate == IyokanBinaryGate::MUX) ? 2 : 1;
-            pending_.push_back(std::move(job));
-            pendingBR_ += brCost;
-            lastArrival_ = now;
-            const size_t depth = pending_.size();
-            pendingBRApprox_.store(pendingBR_, std::memory_order_relaxed);
-            if (iyokanRuntimeProfileEnabled())
-                updateMaximum(gateMaximumQueueDepth, depth);
-            wakeAll = (idleDevices_ > 1 && depth >= 2);
-        }
-        if (wakeAll)
-            ready_.notify_all();
-        else
-            ready_.notify_one();
-    }
-
-    void shutdown()
-    {
-        if (dispatchers_.empty()) return;
-        {
-            std::lock_guard<std::mutex> lock(queueMutex_);
-            stopping_ = true;
-        }
-        ready_.notify_all();
-        for (auto& dispatcher : dispatchers_) dispatcher.join();
-        dispatchers_.clear();
-        deviceLanes_.clear();
-        {
-            std::lock_guard<std::mutex> lock(queueMutex_);
-            stopping_ = false;
-            pending_.clear();
-            pendingBR_ = 0;
-            pendingBRApprox_.store(0, std::memory_order_relaxed);
-            idleDevices_ = 0;
-            idleDevicesAtomic_.store(0, std::memory_order_relaxed);
-        }
-        devices_ = 0;
-    }
-
-private:
-    static constexpr size_t tlweElems = P::n + 1;
-
-    struct MixedBatchSlot {
-        explicit MixedBatchSlot(int cudaDevice, unsigned maxOps)
-            : device(cudaDevice), maxOps(maxOps), maxInputs(3 * maxOps)
-        {
-            cudaSetDevice(device);
-            const size_t inBytes = maxInputs * tlweElems * sizeof(P::T);
-            const size_t outBytes = maxOps * tlweElems * sizeof(P::T);
-            const size_t opsBytes = maxOps * sizeof(cufhe::IndexedGateOp);
-            if (cudaEventCreateWithFlags(&completion, cudaEventDisableTiming) != cudaSuccess ||
-                cudaHostAlloc(reinterpret_cast<void**>(&inHost), inBytes, cudaHostAllocPortable) != cudaSuccess ||
-                cudaHostAlloc(reinterpret_cast<void**>(&outHost), outBytes, cudaHostAllocPortable) != cudaSuccess ||
-                cudaHostAlloc(reinterpret_cast<void**>(&opsHost), opsBytes, cudaHostAllocPortable) != cudaSuccess ||
-                cudaMalloc(reinterpret_cast<void**>(&inDev), inBytes) != cudaSuccess ||
-                cudaMalloc(reinterpret_cast<void**>(&outDev), outBytes) != cudaSuccess ||
-                cudaMalloc(reinterpret_cast<void**>(&opsDev), opsBytes) != cudaSuccess) {
-                cleanup();
-                throw std::runtime_error("Tangor could not allocate CUDA mixed gate batch slot");
-            }
-            jobs.reserve(maxOps);
-        }
-
-        ~MixedBatchSlot() { cleanup(); }
-
-        void cleanup()
-        {
-            cudaSetDevice(device);
-            if (completion != nullptr) cudaEventDestroy(completion);
-            if (inDev != nullptr) cudaFree(inDev);
-            if (outDev != nullptr) cudaFree(outDev);
-            if (opsDev != nullptr) cudaFree(opsDev);
-            if (inHost != nullptr) cudaFreeHost(inHost);
-            if (outHost != nullptr) cudaFreeHost(outHost);
-            if (opsHost != nullptr) cudaFreeHost(opsHost);
-        }
-
-        int device;
-        unsigned maxOps;
-        unsigned maxInputs;
-        cudaEvent_t completion = nullptr;
-        P::T* inHost = nullptr;
-        P::T* outHost = nullptr;
-        cufhe::IndexedGateOp* opsHost = nullptr;
-        P::T* inDev = nullptr;
-        P::T* outDev = nullptr;
-        cufhe::IndexedGateOp* opsDev = nullptr;
-        std::vector<GateBootstrapJob> jobs;
-        uint32_t numBinary = 0;
-        uint32_t numMux = 0;
-    };
-
-    struct DeviceLane {
-        explicit DeviceLane(int cudaDevice, unsigned maxOps) : device(cudaDevice)
-        {
-            cudaSetDevice(device);
-            int leastPriority = 0;
-            int greatestPriority = 0;
-            cudaDeviceGetStreamPriorityRange(&leastPriority, &greatestPriority);
-            if (cudaStreamCreateWithPriority(&stream, cudaStreamNonBlocking, greatestPriority) != cudaSuccess) {
-                if (cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess)
-                    throw std::runtime_error("Tangor could not create CUDA gate stream");
-            }
-            slots[0] = std::make_unique<MixedBatchSlot>(device, maxOps);
-            slots[1] = std::make_unique<MixedBatchSlot>(device, maxOps);
-        }
-
-        ~DeviceLane()
-        {
-            slots[0].reset();
-            slots[1].reset();
-            cudaSetDevice(device);
-            if (stream != nullptr) cudaStreamDestroy(stream);
-        }
-
-        int device;
-        cudaStream_t stream = nullptr;
-        std::array<std::unique_ptr<MixedBatchSlot>, 2> slots;
-    };
-
-    void start(unsigned devices)
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (!dispatchers_.empty()) {
-            if (devices_ != devices)
-                throw std::runtime_error(
-                    "Tangor's CUDA gate worker configuration changed at runtime");
-            return;
-        }
-
-        std::vector<unsigned> budgets(devices);
-        unsigned totalBudget = 0;
-        for (unsigned d = 0; d < devices; ++d) {
-            cudaDeviceProp properties{};
-            if (cudaGetDeviceProperties(&properties, static_cast<int>(d)) != cudaSuccess)
-                throw std::runtime_error("Tangor could not inspect a CUDA device");
-            budgets[d] = 2u * static_cast<unsigned>(properties.multiProcessorCount);
-            totalBudget += budgets[d];
-        }
-        maxBatchBR_ = parsePositiveEnvOrDefault("TANGOR_CUDA_BATCH_MAX_BR", 432);
-        preQueueMinBR_ = std::min<unsigned>(maxBatchBR_, 216u);
-        coalesceGapUs_ = parseNonNegativeEnvOrDefault("TANGOR_CUDA_BATCH_COALESCE_US", 40);
-        coalesceMaxUs_ = parseNonNegativeEnvOrDefault(
-            "TANGOR_CUDA_BATCH_COALESCE_MAX_US",
-            std::max(coalesceGapUs_ * 4, 160u));
-
-        devices_ = devices;
-        idleDevices_ = devices;
-        idleDevicesAtomic_.store(devices, std::memory_order_relaxed);
-        {
-            std::lock_guard<std::mutex> profileLock(criticalProfileMutex);
-            criticalGateBlockBudgets = budgets;
-        }
-        deviceLanes_.reserve(devices);
-        for (unsigned d = 0; d < devices; ++d)
-            deviceLanes_.emplace_back(std::make_unique<DeviceLane>(static_cast<int>(d), maxBatchBR_));
-        gateProfileSlots.store(totalBudget, std::memory_order_relaxed);
-        dispatchers_.reserve(devices);
-        for (unsigned d = 0; d < devices; ++d)
-            dispatchers_.emplace_back([this, d] {
-                cudaSetDevice(static_cast<int>(d));
-                run(static_cast<int>(d));
-            });
-    }
-
-    static void releaseBatch(std::vector<starpu_task*>& tasks,
-                             std::vector<GateBootstrapJob>& jobs)
-    {
-        if (tasks.empty()) return;
-        auto* completion = new GateBootstrapBatchCompletion{std::move(tasks)};
-        const int releaseStatus = starpu_task_insert(
-            &gateBootstrapCompletionCodelet, STARPU_CL_ARGS_NFREE, completion,
-            sizeof(*completion), 0);
-        if (releaseStatus != 0) {
-            delete completion;
-            for (auto& job : jobs)
-                job.state->error.store(releaseStatus, std::memory_order_release);
-        }
-    }
-
-    void finish(DeviceLane& lane, MixedBatchSlot& slot, cudaError_t status)
-    {
-        const auto finishedAt = ProfileClock::now();
-        const unsigned batchSize = static_cast<unsigned>(slot.jobs.size());
-        std::vector<starpu_task*> tasks;
-        tasks.reserve(batchSize);
-        for (size_t i = 0; i < slot.jobs.size(); ++i) {
-            auto& job = slot.jobs[i];
-            if (iyokanRuntimeProfileEnabled()) {
-                const std::uint64_t serviceNanoseconds =
-                    profileElapsed(job.launchedAt, finishedAt);
-                recordIyokanRuntimeProfile(
-                    IyokanProfileKind::CudaGateService, serviceNanoseconds);
-                gateProfileKindServiceNanoseconds[static_cast<size_t>(job.gate)]
-                    .fetch_add(serviceNanoseconds, std::memory_order_relaxed);
-            }
-            appendCriticalOperation(
-                job.criticalOperationId, job.criticalNodeId, "cuda_gate",
-                gateProfileName(job.gate), job.queuedAt, job.launchedAt,
-                finishedAt, lane.device,
-                reinterpret_cast<std::uintptr_t>(lane.stream),
-                batchSize, job.submittedAt);
-            if (status == cudaSuccess) {
-                std::copy_n(slot.outHost + i * tlweElems, tlweElems,
-                            job.output->begin());
-            } else {
-                job.state->error.store(static_cast<int>(status),
-                                       std::memory_order_release);
-            }
-            tasks.push_back(job.task);
-        }
-        releaseBatch(tasks, slot.jobs);
-        slot.jobs.clear();
-        slot.numBinary = 0;
-        slot.numMux = 0;
-    }
-
-    bool launch(DeviceLane& lane, MixedBatchSlot& slot)
-    {
-        const auto launchedAt = ProfileClock::now();
-        const uint32_t totalOps = slot.numBinary + slot.numMux;
-        uint32_t inCount = 0;
-        for (uint32_t i = 0; i < totalOps; ++i) {
-            auto& job = slot.jobs[i];
-            job.launchedAt = launchedAt;
-            if (iyokanRuntimeProfileEnabled())
-                recordIyokanRuntimeProfile(
-                    IyokanProfileKind::CudaGateQueue,
-                    profileElapsed(job.queuedAt, launchedAt));
-
-            const uint32_t idx0 = inCount++;
-            std::copy(job.first->begin(), job.first->end(),
-                      slot.inHost + size_t(idx0) * tlweElems);
-            const uint32_t idx1 = inCount++;
-            std::copy(job.second->begin(), job.second->end(),
-                      slot.inHost + size_t(idx1) * tlweElems);
-            uint32_t idx2 = 0;
-            if (job.third != nullptr) {
-                idx2 = inCount++;
-                std::copy(job.third->begin(), job.third->end(),
-                          slot.inHost + size_t(idx2) * tlweElems);
-            }
-            slot.opsHost[i] = {
-                i, idx0, idx1, idx2,
-                static_cast<uint8_t>(toCufheGateKind(job.gate)), {0, 0, 0}};
-        }
-
-        CriticalCuptiCorrelation correlation(
-            slot.jobs.empty() ? 0 : slot.jobs.front().criticalOperationId);
-        cudaMemcpyAsync(slot.inDev, slot.inHost,
-                        size_t(inCount) * tlweElems * sizeof(P::T),
-                        cudaMemcpyHostToDevice, lane.stream);
-        cudaMemcpyAsync(slot.opsDev, slot.opsHost,
-                        size_t(totalOps) * sizeof(cufhe::IndexedGateOp),
-                        cudaMemcpyHostToDevice, lane.stream);
-        cufhe::MixedGateBootstrapBatch<TFHEpp::lvl01param,
-                                       TFHEpp::lvl1param::μ,
-                                       TFHEpp::lvl10param>(
-            slot.outDev, tlweElems, slot.inDev, tlweElems,
-            slot.opsDev, slot.numBinary, slot.numMux,
-            lane.stream, lane.device);
-        cudaMemcpyAsync(slot.outHost, slot.outDev,
-                        size_t(totalOps) * tlweElems * sizeof(P::T),
-                        cudaMemcpyDeviceToHost, lane.stream);
-        const cudaError_t status = cudaEventRecord(slot.completion, lane.stream);
-        if (status != cudaSuccess) {
-            finish(lane, slot, status);
-            return false;
-        }
-        return true;
-    }
-
-    // Pull in strict FIFO order (preserving Iyokan's ranku critical-path priority),
-    // then partition the pulled batch into [binary..., mux...] for MixedGateBootstrapBatch.
-    // Must be called with queueMutex_ held and non-empty pending_.
-    void pullBatchLocked(MixedBatchSlot& slot, unsigned idle)
-    {
-        const size_t totalBR = pendingBR_;
-        size_t budgetBR = maxBatchBR_;
-        if (idle > 1 && totalBR >= 2) {
-            const size_t fairShare = (totalBR + idle - 1) / idle;
-            budgetBR = std::min<size_t>(budgetBR, fairShare);
-        }
-
-        size_t usedBR = 0;
-        uint32_t takenBin = 0;
-        uint32_t takenMux = 0;
-        while (!pending_.empty()) {
-            const bool isMux = (pending_.front().gate == IyokanBinaryGate::MUX);
-            const size_t cost = isMux ? 2 : 1;
-            if (usedBR + cost > budgetBR && (takenBin + takenMux) > 0)
-                break;
-            slot.jobs.push_back(std::move(pending_.front()));
-            pending_.pop_front();
-            pendingBR_ -= cost;
-            usedBR += cost;
-            if (isMux) ++takenMux;
-            else ++takenBin;
-        }
-        if (takenBin > 0 && takenMux > 0) {
-            std::stable_partition(
-                slot.jobs.begin(), slot.jobs.end(),
-                [](const GateBootstrapJob& j) {
-                    return j.gate != IyokanBinaryGate::MUX;
-                });
-        }
-        slot.numBinary = takenBin;
-        slot.numMux = takenMux;
-        pendingBRApprox_.store(pendingBR_, std::memory_order_relaxed);
-    }
-
-    void run(int device)
-    {
-        DeviceLane& lane = *deviceLanes_[static_cast<unsigned>(device)];
-        int activeIdx = -1;
-
-        for (;;) {
-            if (activeIdx >= 0) {
-                MixedBatchSlot& doneSlot = *lane.slots[static_cast<size_t>(activeIdx)];
-                cudaError_t doneStatus = cudaSuccess;
-                for (unsigned spins = 0;; ++spins) {
-                    doneStatus = cudaEventQuery(doneSlot.completion);
-                    if (doneStatus != cudaErrorNotReady) break;
-                    if (spins < 64)
-                        std::this_thread::yield();
-                    else
-                        std::this_thread::sleep_for(std::chrono::microseconds(5));
-                }
-
-                // If a full wave is already waiting in the queue, launch it on the
-                // alternate slot BEFORE unpacking & releasing doneSlot so the GPU
-                // starts the next wave immediately while CPU unpacks in parallel.
-                // On narrow/tail waves (< preQueueMinBR_), unpack & release first
-                // so dependent downstream gates unlock with minimum latency.
-                int nextIdx = -1;
-                if (pendingBRApprox_.load(std::memory_order_relaxed) >= preQueueMinBR_) {
-                    const int altIdx = 1 - activeIdx;
-                    MixedBatchSlot& altSlot = *lane.slots[static_cast<size_t>(altIdx)];
-                    bool gotWork = false;
-                    bool moreWork = false;
-                    {
-                        std::lock_guard<std::mutex> lock(queueMutex_);
-                        if (pendingBR_ >= preQueueMinBR_) {
-                            pullBatchLocked(altSlot, idleDevices_ + 1u);
-                            gotWork = !altSlot.jobs.empty();
-                            moreWork = !pending_.empty();
+                } else if (!muxWoSEJobs_.empty()) {
+                    const auto waitStart = ProfileClock::now();
+                    while (!stopping_ && cbJobs_.empty() &&
+                           muxWoSEJobs_.size() < size_t(narrowMuxWoSELimit_) * idle) {
+                        const auto now = ProfileClock::now();
+                        const auto sinceLast = std::chrono::duration_cast<std::chrono::microseconds>(
+                            now - lastMuxWoSEArrival_).count();
+                        const auto totalWait = std::chrono::duration_cast<std::chrono::microseconds>(
+                            now - waitStart).count();
+                        if (sinceLast >= 20 || totalWait >= 60) break;
+                        ready_.wait_for(lock, std::chrono::microseconds(std::max<long>(1, 20 - sinceLast)));
+                    }
+                } else if (!gateJobs_.empty()) {
+                    if (gateCoalesceGapUs_ > 0 &&
+                        pendingGateBR_ < size_t(maxGateBatchBR_) * idle) {
+                        const auto waitStart = ProfileClock::now();
+                        while (!stopping_ && cbJobs_.empty() && muxWoSEJobs_.empty() &&
+                               pendingGateBR_ < size_t(maxGateBatchBR_) * idle) {
+                            const auto now = ProfileClock::now();
+                            const auto sinceLast = std::chrono::duration_cast<std::chrono::microseconds>(
+                                now - lastGateArrival_).count();
+                            const auto totalWait = std::chrono::duration_cast<std::chrono::microseconds>(
+                                now - waitStart).count();
+                            if (sinceLast >= gateCoalesceGapUs_ || totalWait >= gateCoalesceMaxUs_)
+                                break;
+                            const auto rem = std::min<long>(
+                                gateCoalesceGapUs_ - sinceLast, gateCoalesceMaxUs_ - totalWait);
+                            ready_.wait_for(lock, std::chrono::microseconds(std::max<long>(1, rem)));
                         }
                     }
-                    if (gotWork) {
-                        if (moreWork) ready_.notify_one();
-                        if (launch(lane, altSlot)) nextIdx = altIdx;
-                    }
-                }
-
-                finish(lane, doneSlot, doneStatus);
-                activeIdx = nextIdx;
-                if (activeIdx >= 0) continue;
-
-                {
-                    std::lock_guard<std::mutex> lock(queueMutex_);
-                    ++idleDevices_;
-                    idleDevicesAtomic_.store(idleDevices_, std::memory_order_relaxed);
-                }
-            }
-
-            // Device is idle: wait for work and adaptively coalesce narrow waves.
-            MixedBatchSlot& slot = *lane.slots[0];
-            {
-                std::unique_lock<std::mutex> lock(queueMutex_);
-                ready_.wait(lock, [&] { return stopping_ || !pending_.empty(); });
-                if (stopping_ && pending_.empty()) break;
-
-                if (coalesceGapUs_ > 0 &&
-                    pendingBR_ < size_t(maxBatchBR_) * std::max(1u, idleDevices_)) {
+                } else if (!ramJobs_.empty()) {
                     const auto waitStart = ProfileClock::now();
-                    while (!stopping_ &&
-                           pendingBR_ < size_t(maxBatchBR_) * std::max(1u, idleDevices_)) {
+                    while (!stopping_ && cbJobs_.empty() && muxWoSEJobs_.empty() &&
+                           gateJobs_.empty() && ramJobs_.size() < size_t(ramActiveChunk_) * idle) {
                         const auto now = ProfileClock::now();
                         const auto sinceLast = std::chrono::duration_cast<std::chrono::microseconds>(
-                            now - lastArrival_).count();
+                            now - lastRamArrival_).count();
                         const auto totalWait = std::chrono::duration_cast<std::chrono::microseconds>(
                             now - waitStart).count();
-                        if (sinceLast >= coalesceGapUs_ || totalWait >= coalesceMaxUs_)
-                            break;
-                        const auto rem = std::min<long>(
-                            coalesceGapUs_ - sinceLast, coalesceMaxUs_ - totalWait);
-                        ready_.wait_for(lock, std::chrono::microseconds(std::max<long>(1, rem)));
+                        if (sinceLast >= 25 || totalWait >= 100) break;
+                        ready_.wait_for(lock, std::chrono::microseconds(std::max<long>(1, 25 - sinceLast)));
                     }
                 }
 
-                if (pending_.empty()) continue;
-
-                const unsigned idle = std::max(1u, idleDevices_);
-                pullBatchLocked(slot, idle);
+                if (!pullHighestPriorityLocked(slot, std::max(1u, idleDevices_), false))
+                    continue;
                 --idleDevices_;
-                idleDevicesAtomic_.store(idleDevices_, std::memory_order_relaxed);
-                const bool moreWork = !pending_.empty();
+                const bool moreWork = hasAnyWorkLocked();
                 lock.unlock();
                 if (moreWork) ready_.notify_one();
             }
@@ -1379,7 +1531,6 @@ private:
             } else {
                 std::lock_guard<std::mutex> lock(queueMutex_);
                 ++idleDevices_;
-                idleDevicesAtomic_.store(idleDevices_, std::memory_order_relaxed);
             }
         }
     }
@@ -1387,306 +1538,41 @@ private:
     std::mutex mutex_;
     std::mutex queueMutex_;
     std::condition_variable ready_;
-    std::deque<GateBootstrapJob> pending_;
-    size_t pendingBR_ = 0;
-    std::atomic_size_t pendingBRApprox_{0};
-    ProfileClock::time_point lastArrival_{};
+    std::deque<GateBootstrapJob> gateJobs_;
+    std::deque<RamBootstrapJob> ramJobs_;
+    std::deque<MuxWoSEJob> muxWoSEJobs_;
+    std::deque<CircuitBootstrapJob> cbJobs_;
+    size_t pendingGateBR_ = 0;
+    std::atomic_bool fastReady_{false};
+    ProfileClock::time_point lastGateArrival_{};
+    ProfileClock::time_point lastRamArrival_{};
+    ProfileClock::time_point lastMuxWoSEArrival_{};
+    ProfileClock::time_point lastCBArrival_{};
     std::vector<std::unique_ptr<DeviceLane>> deviceLanes_;
     std::vector<std::thread> dispatchers_;
+
+    std::mutex cbPostInitMutex_;
+    std::mutex cbPostMutex_;
+    std::condition_variable cbPostReady_;
+    std::deque<CBPostItem> cbPostQueue_;
+    std::vector<std::thread> cbPostWorkers_;
+    bool cbPostStopping_ = false;
+
     bool stopping_ = false;
     unsigned devices_ = 0;
     unsigned idleDevices_ = 0;
-    std::atomic_uint idleDevicesAtomic_{0};
-    unsigned maxBatchBR_ = 432;
+    unsigned maxGateBatchBR_ = 432;
     unsigned preQueueMinBR_ = 216;
-    unsigned coalesceGapUs_ = 40;
-    unsigned coalesceMaxUs_ = 160;
+    unsigned gateCoalesceGapUs_ = 40;
+    unsigned gateCoalesceMaxUs_ = 160;
+    unsigned maxRamBatch_ = 512;
+    unsigned ramActiveChunk_ = 256;
+    unsigned narrowGateLimitBR_ = 13;
+    unsigned narrowMuxWoSELimit_ = 6;
+    unsigned narrowCBLimit_ = 12;
 };
 
-GateBootstrapCudaPool gateBootstrapCudaPool;
-
-// Batched multi-GPU HomMUXwoSE pool (replaces 78-211ms CPU HomMUXwoSE with ~2.5ms GPU!).
-struct MuxWoSEJob {
-    IyokanTRLWE* output;
-    const IyokanTLWE* select;
-    const IyokanTLWE* whenTrue;
-    const IyokanTLWE* whenFalse;
-    starpu_task* task;
-    std::shared_ptr<IyokanStarpuTask::State> state;
-    ProfileClock::time_point queuedAt{};
-    ProfileClock::time_point launchedAt{};
-    ProfileClock::time_point submittedAt{};
-    std::uint64_t criticalOperationId = 0;
-    int criticalNodeId = -1;
-    std::string criticalKind;
-};
-
-class MuxWoSECudaPool {
-public:
-    void prepare(unsigned devices) { start(devices); }
-
-    void enqueue(MuxWoSEJob job)
-    {
-        const auto now = ProfileClock::now();
-        job.queuedAt = now;
-        bool wakeAll = false;
-        {
-            std::lock_guard<std::mutex> lock(queueMutex_);
-            jobs_.push_back(std::move(job));
-            lastArrival_ = now;
-            wakeAll = (idleDevices_ > 1 && jobs_.size() >= 2);
-        }
-        if (wakeAll)
-            ready_.notify_all();
-        else
-            ready_.notify_one();
-    }
-
-    void shutdown()
-    {
-        if (dispatchers_.empty()) return;
-        {
-            std::lock_guard<std::mutex> lock(queueMutex_);
-            stopping_ = true;
-        }
-        ready_.notify_all();
-        for (auto& d : dispatchers_) d.join();
-        dispatchers_.clear();
-        lanes_.clear();
-        {
-            std::lock_guard<std::mutex> lock(queueMutex_);
-            stopping_ = false;
-            jobs_.clear();
-            idleDevices_ = 0;
-        }
-        devices_ = 0;
-    }
-
-private:
-    static constexpr size_t l0Elems = TFHEpp::lvl0param::n + 1;
-    static constexpr size_t trlweElems =
-        (TFHEpp::lvl1param::k + 1) * TFHEpp::lvl1param::n;
-
-    struct Lane {
-        explicit Lane(int cudaDevice, unsigned cap)
-            : device(cudaDevice), capacity(cap)
-        {
-            cudaSetDevice(device);
-            const size_t inBytes = cap * l0Elems * sizeof(TFHEpp::lvl0param::T);
-            const size_t outBytes = cap * trlweElems * sizeof(TFHEpp::lvl1param::T);
-            int leastPriority = 0;
-            int greatestPriority = 0;
-            cudaDeviceGetStreamPriorityRange(&leastPriority, &greatestPriority);
-            const cudaError_t streamStatus =
-                cudaStreamCreateWithPriority(&stream, cudaStreamNonBlocking, greatestPriority);
-            if ((streamStatus != cudaSuccess &&
-                 cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess) ||
-                cudaEventCreateWithFlags(&completion, cudaEventDisableTiming) != cudaSuccess ||
-                cudaHostAlloc(reinterpret_cast<void**>(&selHost), inBytes, cudaHostAllocPortable) != cudaSuccess ||
-                cudaHostAlloc(reinterpret_cast<void**>(&tHost), inBytes, cudaHostAllocPortable) != cudaSuccess ||
-                cudaHostAlloc(reinterpret_cast<void**>(&fHost), inBytes, cudaHostAllocPortable) != cudaSuccess ||
-                cudaHostAlloc(reinterpret_cast<void**>(&outHost), outBytes, cudaHostAllocPortable) != cudaSuccess ||
-                cudaMalloc(reinterpret_cast<void**>(&selDev), inBytes) != cudaSuccess ||
-                cudaMalloc(reinterpret_cast<void**>(&tDev), inBytes) != cudaSuccess ||
-                cudaMalloc(reinterpret_cast<void**>(&fDev), inBytes) != cudaSuccess ||
-                cudaMalloc(reinterpret_cast<void**>(&outDev), outBytes) != cudaSuccess) {
-                cleanup();
-                throw std::runtime_error("Tangor could not allocate CUDA MuxWoSE lane");
-            }
-            jobs.reserve(cap);
-        }
-
-        ~Lane() { cleanup(); }
-
-        void cleanup()
-        {
-            cudaSetDevice(device);
-            if (completion != nullptr) cudaEventDestroy(completion);
-            if (selDev != nullptr) cudaFree(selDev);
-            if (tDev != nullptr) cudaFree(tDev);
-            if (fDev != nullptr) cudaFree(fDev);
-            if (outDev != nullptr) cudaFree(outDev);
-            if (selHost != nullptr) cudaFreeHost(selHost);
-            if (tHost != nullptr) cudaFreeHost(tHost);
-            if (fHost != nullptr) cudaFreeHost(fHost);
-            if (outHost != nullptr) cudaFreeHost(outHost);
-            if (stream != nullptr) cudaStreamDestroy(stream);
-        }
-
-        int device;
-        unsigned capacity;
-        cudaStream_t stream = nullptr;
-        cudaEvent_t completion = nullptr;
-        TFHEpp::lvl0param::T* selHost = nullptr;
-        TFHEpp::lvl0param::T* tHost = nullptr;
-        TFHEpp::lvl0param::T* fHost = nullptr;
-        TFHEpp::lvl1param::T* outHost = nullptr;
-        TFHEpp::lvl0param::T* selDev = nullptr;
-        TFHEpp::lvl0param::T* tDev = nullptr;
-        TFHEpp::lvl0param::T* fDev = nullptr;
-        TFHEpp::lvl1param::T* outDev = nullptr;
-        std::vector<MuxWoSEJob> jobs;
-    };
-
-    void start(unsigned devices)
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (!dispatchers_.empty()) return;
-        devices_ = devices;
-        idleDevices_ = devices;
-        lanes_.reserve(devices);
-        for (unsigned d = 0; d < devices; ++d)
-            lanes_.emplace_back(std::make_unique<Lane>(static_cast<int>(d), maxBatch_));
-        dispatchers_.reserve(devices);
-        for (unsigned d = 0; d < devices; ++d)
-            dispatchers_.emplace_back([this, d] {
-                cudaSetDevice(static_cast<int>(d));
-                run(static_cast<int>(d));
-            });
-    }
-
-    void finish(Lane& lane, cudaError_t status)
-    {
-        const auto finishedAt = ProfileClock::now();
-        const unsigned batchSize = static_cast<unsigned>(lane.jobs.size());
-        std::vector<starpu_task*> tasks;
-        tasks.reserve(batchSize);
-        for (size_t i = 0; i < lane.jobs.size(); ++i) {
-            auto& job = lane.jobs[i];
-            if (iyokanRuntimeProfileEnabled())
-                recordIyokanRuntimeProfile(
-                    IyokanProfileKind::MuxWoSE,
-                    profileElapsed(job.launchedAt, finishedAt));
-            appendCriticalOperation(
-                job.criticalOperationId, job.criticalNodeId, "cuda_muxwose",
-                job.criticalKind.empty() ? "mux_wose" : job.criticalKind,
-                job.queuedAt, job.launchedAt, finishedAt, lane.device,
-                reinterpret_cast<std::uintptr_t>(lane.stream),
-                batchSize, job.submittedAt);
-            if (status == cudaSuccess) {
-                const auto* src = lane.outHost + i * trlweElems;
-                std::copy_n(src, TFHEpp::lvl1param::n, (*job.output)[0].begin());
-                std::copy_n(src + TFHEpp::lvl1param::n, TFHEpp::lvl1param::n,
-                            (*job.output)[1].begin());
-            } else {
-                job.state->error.store(static_cast<int>(status),
-                                       std::memory_order_release);
-            }
-            tasks.push_back(job.task);
-        }
-        auto* completion = new GateBootstrapBatchCompletion{std::move(tasks)};
-        const int releaseStatus = starpu_task_insert(
-            &gateBootstrapCompletionCodelet, STARPU_CL_ARGS_NFREE, completion,
-            sizeof(*completion), 0);
-        if (releaseStatus != 0) {
-            delete completion;
-            for (auto& job : lane.jobs)
-                job.state->error.store(releaseStatus, std::memory_order_release);
-        }
-        lane.jobs.clear();
-    }
-
-    void launch(Lane& lane)
-    {
-        const auto launchedAt = ProfileClock::now();
-        const size_t count = lane.jobs.size();
-        for (size_t i = 0; i < count; ++i) {
-            auto& job = lane.jobs[i];
-            job.launchedAt = launchedAt;
-            std::copy(job.select->begin(), job.select->end(), lane.selHost + i * l0Elems);
-            std::copy(job.whenTrue->begin(), job.whenTrue->end(), lane.tHost + i * l0Elems);
-            std::copy(job.whenFalse->begin(), job.whenFalse->end(), lane.fHost + i * l0Elems);
-        }
-        CriticalCuptiCorrelation correlation(
-            lane.jobs.empty() ? 0 : lane.jobs.front().criticalOperationId);
-        const size_t inBytes = count * l0Elems * sizeof(TFHEpp::lvl0param::T);
-        cudaMemcpyAsync(lane.selDev, lane.selHost, inBytes, cudaMemcpyHostToDevice, lane.stream);
-        cudaMemcpyAsync(lane.tDev, lane.tHost, inBytes, cudaMemcpyHostToDevice, lane.stream);
-        cudaMemcpyAsync(lane.fDev, lane.fHost, inBytes, cudaMemcpyHostToDevice, lane.stream);
-        cufhe::MuxWoSEBootstrapBatch(
-            lane.outDev, trlweElems, lane.selDev, l0Elems,
-            lane.tDev, l0Elems, lane.fDev, l0Elems,
-            static_cast<uint32_t>(count), lane.stream, lane.device);
-        cudaMemcpyAsync(lane.outHost, lane.outDev,
-                        count * trlweElems * sizeof(TFHEpp::lvl1param::T),
-                        cudaMemcpyDeviceToHost, lane.stream);
-        const cudaError_t status = cudaEventRecord(lane.completion, lane.stream);
-        if (status != cudaSuccess)
-            finish(lane, status);
-    }
-
-    void run(int device)
-    {
-        Lane& lane = *lanes_[static_cast<unsigned>(device)];
-        for (;;) {
-            if (!lane.jobs.empty()) {
-                for (unsigned spins = 0;; ++spins) {
-                    const cudaError_t status = cudaEventQuery(lane.completion);
-                    if (status != cudaErrorNotReady) {
-                        finish(lane, status);
-                        break;
-                    }
-                    if (spins < 64)
-                        std::this_thread::yield();
-                    else
-                        std::this_thread::sleep_for(std::chrono::microseconds(5));
-                }
-                {
-                    std::lock_guard<std::mutex> lock(queueMutex_);
-                    ++idleDevices_;
-                }
-            }
-
-            {
-                std::unique_lock<std::mutex> lock(queueMutex_);
-                ready_.wait(lock, [&] { return stopping_ || !jobs_.empty(); });
-                if (stopping_ && jobs_.empty()) break;
-
-                const auto waitStart = ProfileClock::now();
-                while (!stopping_ && jobs_.size() < size_t(maxBatch_)) {
-                    const auto now = ProfileClock::now();
-                    const auto sinceLast = std::chrono::duration_cast<std::chrono::microseconds>(
-                        now - lastArrival_).count();
-                    const auto totalWait = std::chrono::duration_cast<std::chrono::microseconds>(
-                        now - waitStart).count();
-                    if (sinceLast >= 30 || totalWait >= 120) break;
-                    ready_.wait_for(lock, std::chrono::microseconds(10));
-                }
-                if (jobs_.empty()) continue;
-
-                const unsigned idle = std::max(1u, idleDevices_);
-                size_t take = jobs_.size();
-                if (idle > 1 && take >= 2)
-                    take = (take + idle - 1) / idle;
-                if (take > maxBatch_) take = maxBatch_;
-                for (size_t i = 0; i < take; ++i) {
-                    lane.jobs.push_back(std::move(jobs_.front()));
-                    jobs_.pop_front();
-                }
-                --idleDevices_;
-                const bool moreWork = !jobs_.empty();
-                lock.unlock();
-                if (moreWork) ready_.notify_one();
-            }
-
-            launch(lane);
-        }
-    }
-
-    std::mutex mutex_;
-    std::mutex queueMutex_;
-    std::condition_variable ready_;
-    std::deque<MuxWoSEJob> jobs_;
-    ProfileClock::time_point lastArrival_{};
-    std::vector<std::unique_ptr<Lane>> lanes_;
-    std::vector<std::thread> dispatchers_;
-    bool stopping_ = false;
-    unsigned devices_ = 0;
-    unsigned idleDevices_ = 0;
-    static constexpr unsigned maxBatch_ = 128;
-};
-
-MuxWoSECudaPool muxWoSECudaPool;
+UnifiedCudaPool unifiedCudaPool;
 #endif
 
 void flushCapturedCMUXBatch();
@@ -1704,6 +1590,7 @@ starpu_data_handle_t persistentHandleFor(IyokanTLWE& value)
                                 reinterpret_cast<uintptr_t>(data),
                                 value.size(), sizeof(P::T));
     persistentHandles.emplace(data, handle);
+    hasPersistentHandles.store(true, std::memory_order_release);
     return handle;
 }
 
@@ -1718,6 +1605,7 @@ starpu_data_handle_t persistentVariableHandleFor(void* value, size_t size)
     starpu_variable_data_register(&handle, STARPU_MAIN_RAM,
                                   reinterpret_cast<uintptr_t>(value), size);
     persistentVariableHandles.emplace(value, handle);
+    hasPersistentVariableHandles.store(true, std::memory_order_release);
     return handle;
 }
 
@@ -1912,11 +1800,19 @@ void cmuxFFTBatchCodelet(void* buffers[], void* clArg)
         // Preserve aliased branches just like the single-operation CPU
         // codelets.  Batches contain only independent operations, but an
         // individual RAM update may still use its accumulator in place.
-        const IyokanTRLWE whenTrue = *reinterpret_cast<const IyokanTRLWE*>(
+        const auto& whenTrue = *reinterpret_cast<const IyokanTRLWE*>(
             STARPU_VARIABLE_GET_PTR(buffers[op.whenTrue]));
-        const IyokanTRLWE whenFalse = *reinterpret_cast<const IyokanTRLWE*>(
+        const auto& whenFalse = *reinterpret_cast<const IyokanTRLWE*>(
             STARPU_VARIABLE_GET_PTR(buffers[op.whenFalse]));
-        TFHEpp::CMUXFFT<TFHEpp::lvl1param>(output, select, whenTrue, whenFalse);
+        if (&output == &whenTrue || &output == &whenFalse) {
+            const IyokanTRLWE trueCopy = whenTrue;
+            const IyokanTRLWE falseCopy = whenFalse;
+            TFHEpp::CMUXFFT<TFHEpp::lvl1param>(output, select, trueCopy,
+                                               falseCopy);
+        } else {
+            TFHEpp::CMUXFFT<TFHEpp::lvl1param>(output, select, whenTrue,
+                                               whenFalse);
+        }
     }
 }
 
@@ -1973,35 +1869,6 @@ starpu_codelet makeCodelet(Function function, const char* name,
     codelet.model = model;
     return codelet;
 }
-
-#ifdef USE_CUFHEPP
-void cudaGatePoolSubmissionCodelet(void*[], void* argument)
-{
-    // The job remains live in the CUDA dispatcher until its event signals;
-    // releasing the task end-dependency there is what exposes the output to
-    // StarPU's dependent tasks.
-    std::unique_ptr<GateBootstrapJob> job(
-        static_cast<GateBootstrapJob*>(argument));
-    gateBootstrapCudaPool.enqueue(std::move(*job));
-}
-
-starpu_codelet cudaGatePoolBinaryCodelet = makeCodelet(
-    cudaGatePoolSubmissionCodelet, "IyokanCudaGatePoolBinary",
-    {STARPU_W, STARPU_R, STARPU_R});
-starpu_codelet cudaGatePoolMuxCodelet = makeCodelet(
-    cudaGatePoolSubmissionCodelet, "IyokanCudaGatePoolMux",
-    {STARPU_W, STARPU_R, STARPU_R, STARPU_R});
-
-void cudaMuxWoSEPoolSubmissionCodelet(void*[], void* argument)
-{
-    std::unique_ptr<MuxWoSEJob> job(static_cast<MuxWoSEJob*>(argument));
-    muxWoSECudaPool.enqueue(std::move(*job));
-}
-
-starpu_codelet cudaMuxWoSEPoolCodelet = makeCodelet(
-    cudaMuxWoSEPoolSubmissionCodelet, "IyokanCudaMuxWoSEPool",
-    {STARPU_W, STARPU_R, STARPU_R, STARPU_R});
-#endif
 
 #ifdef USE_CUFHEPP
 void addCudaImplementation(starpu_codelet& codelet,
@@ -2201,45 +2068,9 @@ std::shared_ptr<IyokanStarpuTask> submitCudaGatePoolAsync(
     IyokanBinaryGate gate, std::array<IyokanTLWE*, Count> values)
 {
     static_assert(Count == 3 || Count == 4);
-    std::array<starpu_data_handle_t, Count> handles{};
-    for (size_t i = 0; i < Count; ++i)
-        handles[i] = persistentHandleFor(*values[i]);
-
-    gateBootstrapCudaPool.prepare(configuredCudaDevices);
-    auto state = std::make_shared<IyokanStarpuTask::State>();
-    initializeCriticalState(state);
-    state->output = handles[0];
-    auto* callbackState =
-        new std::shared_ptr<IyokanStarpuTask::State>(state);
-    auto* job = new GateBootstrapJob{
+    return unifiedCudaPool.submitGate(
         gate, values[0], values[1], values[2],
-        Count == 4 ? values[3] : nullptr, nullptr, state,
-        {}, {}, {}, 0, -1, {}};
-    job->criticalOperationId = state->criticalOperationId;
-    job->criticalNodeId = state->criticalNodeId;
-    job->criticalKind = state->criticalKind;
-    job->submittedAt = state->criticalQueuedAt;
-
-    starpu_task* const task = starpu_task_create();
-    task->cl = Count == 3 ? &cudaGatePoolBinaryCodelet : &cudaGatePoolMuxCodelet;
-    for (size_t i = 0; i < Count; ++i)
-        task->handles[i] = handles[i];
-    task->cl_arg = job;
-    task->callback_func = taskCompleted;
-    task->callback_arg = callbackState;
-    job->task = task;
-    // The CPU codelet only enqueues work.  Keep StarPU's W/R dependency open
-    // until the CUDA dispatcher copies the result back and releases it.
-    starpu_task_end_dep_add(task, 1);
-    const int status = starpu_task_submit(task);
-    if (status != 0) {
-        delete callbackState;
-        delete job;
-        starpu_task_destroy(task);
-        throw std::runtime_error("Tangor could not submit a CUDA pool gate");
-    }
-    return std::shared_ptr<IyokanStarpuTask>(
-        new IyokanStarpuTask(std::move(state)));
+        Count == 4 ? values[3] : nullptr, configuredCudaDevices);
 }
 #endif
 
@@ -2384,6 +2215,13 @@ std::shared_ptr<IyokanStarpuTask> submitMuxWoSEAsync(
     IyokanTRLWE& output, const IyokanTLWE& select,
     const IyokanTLWE& whenTrue, const IyokanTLWE& whenFalse)
 {
+#if defined(USE_CUFHEPP) && defined(USE_GPU_FFT) && defined(USE_BLOCK_BINARY)
+    if (configuredCudaDevices != 0 && cudaGatePoolEnabled) {
+        return unifiedCudaPool.submitMuxWoSE(
+            output, select, whenTrue, whenFalse, configuredCudaDevices);
+    }
+#endif
+
     const starpu_data_handle_t outputHandle =
         persistentVariableHandleFor(&output, sizeof(output));
     const std::array<starpu_data_handle_t, 3> inputHandles{
@@ -2396,40 +2234,6 @@ std::shared_ptr<IyokanStarpuTask> submitMuxWoSEAsync(
     state->output = outputHandle;
     auto* callbackState =
         new std::shared_ptr<IyokanStarpuTask::State>(state);
-
-#if defined(USE_CUFHEPP) && defined(USE_GPU_FFT) && defined(USE_BLOCK_BINARY)
-    if (configuredCudaDevices != 0) {
-        muxWoSECudaPool.prepare(configuredCudaDevices);
-        auto* job = new MuxWoSEJob{
-            &output, &select, &whenTrue, &whenFalse,
-            nullptr, state, {}, {}, {}, 0, -1, {}};
-        job->criticalOperationId = state->criticalOperationId;
-        job->criticalNodeId = state->criticalNodeId;
-        job->criticalKind = state->criticalKind;
-        job->submittedAt = state->criticalQueuedAt;
-
-        starpu_task* const task = starpu_task_create();
-        task->cl = &cudaMuxWoSEPoolCodelet;
-        task->handles[0] = outputHandle;
-        task->handles[1] = inputHandles[0];
-        task->handles[2] = inputHandles[1];
-        task->handles[3] = inputHandles[2];
-        task->cl_arg = job;
-        task->callback_func = taskCompleted;
-        task->callback_arg = callbackState;
-        job->task = task;
-        starpu_task_end_dep_add(task, 1);
-        const int status = starpu_task_submit(task);
-        if (status != 0) {
-            delete callbackState;
-            delete job;
-            starpu_task_destroy(task);
-            throw std::runtime_error("Tangor could not submit a CUDA MuxWoSE task");
-        }
-        return std::shared_ptr<IyokanStarpuTask>(
-            new IyokanStarpuTask(std::move(state)));
-    }
-#endif
 
     const int status = starpu_task_insert(
         &muxWoSEStarpuCodelet, STARPU_W, outputHandle, STARPU_R,
@@ -2448,7 +2252,7 @@ std::shared_ptr<IyokanStarpuTask> submitRamGateBootstrapAsync(
 {
 #ifdef USE_CUFHEPP
     if (configuredCudaDevices != 0)
-        return ramBootstrapCudaPool.submit(output, input, configuredCudaDevices);
+        return unifiedCudaPool.submitRam(output, input, configuredCudaDevices);
 #endif
     return submitVariableAsync<2>(
         ramGateBootstrapStarpuCodelet,
@@ -2465,6 +2269,8 @@ void waitForTask(const std::shared_ptr<IyokanStarpuTask>& task)
 
 void markVariableHostWrite(void* value)
 {
+    if (!hasPersistentVariableHandles.load(std::memory_order_acquire))
+        return;
     starpu_data_handle_t handle{};
     {
         std::lock_guard<std::mutex> lock(persistentHandlesMutex);
@@ -2719,9 +2525,7 @@ void shutdownIyokanStarpu()
         return;
 
 #ifdef USE_CUFHEPP
-    ramBootstrapCudaPool.shutdown();
-    gateBootstrapCudaPool.shutdown();
-    muxWoSECudaPool.shutdown();
+    unifiedCudaPool.shutdown();
 #endif
     starpu_task_wait_for_all();
     printRuntimeProfile();
@@ -2733,6 +2537,8 @@ void shutdownIyokanStarpu()
             starpu_data_unregister_no_coherency(handle);
         persistentHandles.clear();
         persistentVariableHandles.clear();
+        hasPersistentHandles.store(false, std::memory_order_release);
+        hasPersistentVariableHandles.store(false, std::memory_order_release);
     }
 #ifdef USE_CUFHEPP
     cleanupIyokanCufhepp();
@@ -2821,6 +2627,8 @@ void synchronizeIyokanStarpuCapture()
 
 void synchronizeIyokanTLWE(const IyokanTLWE& value)
 {
+    if (!hasPersistentHandles.load(std::memory_order_acquire))
+        return;
     starpu_data_handle_t handle{};
     {
         std::lock_guard<std::mutex> lock(persistentHandlesMutex);
@@ -2836,6 +2644,8 @@ void synchronizeIyokanTLWE(const IyokanTLWE& value)
 
 void markIyokanTLWEHostWrite(IyokanTLWE& value)
 {
+    if (!hasPersistentHandles.load(std::memory_order_acquire))
+        return;
     starpu_data_handle_t handle{};
     {
         std::lock_guard<std::mutex> lock(persistentHandlesMutex);
@@ -2885,9 +2695,17 @@ void runIyokanStarpuBinaryGate(IyokanBinaryGate gate, IyokanTLWE& output,
 
 void runIyokanStarpuNot(IyokanTLWE& output, const IyokanTLWE& input)
 {
-    // NOT is linear and does not need an evaluation key, but it still uses the
-    // same StarPU lifetime as the bootstrapped gates.
+    // NOT is a cheap linear negation (~0.1 us). When the direct CUDA gate pool
+    // is active and no StarPU TLWE handles are registered, execute inline to
+    // avoid a StarPU task round-trip on every inverted wire.
     if (captureActive) flushCapturedCMUXBatch();
+#ifdef USE_CUFHEPP
+    if (cudaGatePoolEnabled && !hasPersistentHandles.load(std::memory_order_acquire)) {
+        for (size_t i = 0; i < output.size(); ++i)
+            output[i] = -input[i];
+        return;
+    }
+#endif
     ensureStarpuRuntime();
     if (captureActive) {
         captureTask(submitAsync(notStarpuCodelet,
@@ -2941,10 +2759,15 @@ void runIyokanStarpuCMUXFFT(IyokanTRLWE& output,
     // independent CMUX chains. Preserve branch aliases exactly as the CPU
     // codelets do, then notify StarPU only that the host value changed.
     if (!cudaCMUXBatchingEnabled) {
-        const IyokanTRLWE trueCopy = whenTrue;
-        const IyokanTRLWE falseCopy = whenFalse;
-        TFHEpp::CMUXFFT<TFHEpp::lvl1param>(output, select, trueCopy,
-                                           falseCopy);
+        if (&output == &whenTrue || &output == &whenFalse) {
+            const IyokanTRLWE trueCopy = whenTrue;
+            const IyokanTRLWE falseCopy = whenFalse;
+            TFHEpp::CMUXFFT<TFHEpp::lvl1param>(output, select, trueCopy,
+                                               falseCopy);
+        } else {
+            TFHEpp::CMUXFFT<TFHEpp::lvl1param>(output, select, whenTrue,
+                                               whenFalse);
+        }
         if (captureProfileActive)
             ++captureProfileCmuxOperations;
         markIyokanTRLWEHostWrite(output);
@@ -3039,8 +2862,8 @@ std::shared_ptr<IyokanStarpuTask> runIyokanStarpuRamGateBootstrapBatch(
     if (configuredCudaDevices == 0)
         throw std::runtime_error(
             "Tangor RAM bootstrap batching requires a CUDA device");
-    auto task = ramBootstrapCudaPool.submitBatch(outputs, inputs,
-                                                 configuredCudaDevices);
+    auto task = unifiedCudaPool.submitRamBatch(outputs, inputs,
+                                               configuredCudaDevices);
     if (captureActive)
         captureTask(task);
     return task;
@@ -3053,5 +2876,78 @@ std::shared_ptr<IyokanStarpuTask> runIyokanStarpuRamGateBootstrapBatch(
 #endif
 }
 
+void runIyokanStarpuCircuitBootstrapSubset(IyokanTRGSWFFT& output,
+                                           const IyokanTLWE& input,
+                                           const TFHEpp::EvalKey& evalKey)
+{
+    if (captureActive) flushCapturedCMUXBatch();
+#ifdef USE_CUFHEPP
+    if (configuredCudaDevices != 0) {
+        ensureStarpu(evalKey);
+        if (cufhe::IsCircuitBootstrappingInitialized()) {
+            auto task = unifiedCudaPool.submitCircuitBootstrap(
+                &output, nullptr, false, input, evalKey, configuredCudaDevices);
+            if (captureActive) {
+                captureTask(std::move(task));
+                return;
+            }
+            waitForTask(task);
+            return;
+        }
+    }
+#endif
+    TFHEpp::CircuitBootstrappingSubset<TFHEpp::lvl02param, TFHEpp::lvl21param>(
+        output, input, evalKey);
+}
+
+void runIyokanStarpuCircuitBootstrapSubsetInv(IyokanTRGSWFFT& output,
+                                              const IyokanTLWE& input,
+                                              const TFHEpp::EvalKey& evalKey)
+{
+    if (captureActive) flushCapturedCMUXBatch();
+#ifdef USE_CUFHEPP
+    if (configuredCudaDevices != 0) {
+        ensureStarpu(evalKey);
+        if (cufhe::IsCircuitBootstrappingInitialized()) {
+            auto task = unifiedCudaPool.submitCircuitBootstrap(
+                &output, nullptr, true, input, evalKey, configuredCudaDevices);
+            if (captureActive) {
+                captureTask(std::move(task));
+                return;
+            }
+            waitForTask(task);
+            return;
+        }
+    }
+#endif
+    TFHEpp::CircuitBootstrappingSubsetInv<TFHEpp::lvl02param, TFHEpp::lvl21param>(
+        output, input, evalKey);
+}
+
+void runIyokanStarpuCircuitBootstrapSubsetWithInv(
+    IyokanTRGSWFFT& outputNormal, IyokanTRGSWFFT& outputInverted,
+    const IyokanTLWE& input, const TFHEpp::EvalKey& evalKey)
+{
+    if (captureActive) flushCapturedCMUXBatch();
+#ifdef USE_CUFHEPP
+    if (configuredCudaDevices != 0) {
+        ensureStarpu(evalKey);
+        if (cufhe::IsCircuitBootstrappingInitialized()) {
+            auto task = unifiedCudaPool.submitCircuitBootstrap(
+                &outputNormal, &outputInverted, false, input, evalKey,
+                configuredCudaDevices);
+            if (captureActive) {
+                captureTask(std::move(task));
+                return;
+            }
+            waitForTask(task);
+            return;
+        }
+    }
+#endif
+    TFHEpp::CircuitBootstrappingSubsetWithInv<TFHEpp::lvl02param,
+                                              TFHEpp::lvl21param>(
+        outputNormal, outputInverted, input, evalKey);
+}
 
 }  // namespace Tangor

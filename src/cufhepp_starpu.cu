@@ -97,6 +97,26 @@ bool parseGateKind(const std::string& name, cufhe::GateOpKind& kind)
     return false;
 }
 
+// Fold input inversions (NOT gates) directly into binary GateOpKind at zero cost.
+cufhe::GateOpKind foldBinaryNot(cufhe::GateOpKind kind, bool inv0, bool inv1)
+{
+    using K = cufhe::GateOpKind;
+    if (!inv0 && !inv1) return kind;
+    switch (kind) {
+    case K::AND:   return inv0 ? (inv1 ? K::NOR   : K::ANDNY) : K::ANDYN;
+    case K::NAND:  return inv0 ? (inv1 ? K::OR    : K::ORYN)  : K::ORNY;
+    case K::ANDYN: return inv0 ? (inv1 ? K::ANDNY : K::NOR)   : K::AND;
+    case K::ANDNY: return inv0 ? (inv1 ? K::ANDYN : K::AND)   : K::NOR;
+    case K::OR:    return inv0 ? (inv1 ? K::NAND  : K::ORNY)  : K::ORYN;
+    case K::NOR:   return inv0 ? (inv1 ? K::AND   : K::ANDYN) : K::ANDNY;
+    case K::ORYN:  return inv0 ? (inv1 ? K::ORNY  : K::NAND)  : K::OR;
+    case K::ORNY:  return inv0 ? (inv1 ? K::ORYN  : K::OR)    : K::NAND;
+    case K::XOR:   return (inv0 != inv1) ? K::XNOR : K::XOR;
+    case K::XNOR:  return (inv0 != inv1) ? K::XOR  : K::XNOR;
+    default:       return kind;
+    }
+}
+
 }  // namespace
 
 bool CufheppInitialize(const TFHEpp::EvalKey& ek)
@@ -219,14 +239,89 @@ void CufheppEvaluateCircuit(const YosysJSONparser::ParsedBC& netlist,
     const uint32_t numWires = static_cast<uint32_t>(bitToWire.size());
     cipherout.resize(netlist.output_vector.size());
 
+    // 1b. Collapse NOT chains and fold NOTs directly into consumer gate kinds.
+    std::vector<int> rawProducer(numWires, -1);
+    for (size_t i = 0; i < numGates; ++i)
+        rawProducer[gates[i].out] = static_cast<int>(i);
+
+    std::vector<uint32_t> wireRoot(numWires);
+    std::vector<uint8_t> wireInv(numWires, 0);
+    std::vector<uint8_t> wireResolved(numWires, 0);
+    std::function<void(uint32_t)> resolveNot = [&](uint32_t w) {
+        if (wireResolved[w]) return;
+        wireResolved[w] = 1;
+        const int prod = rawProducer[w];
+        if (prod >= 0 && gates[prod].isNot) {
+            const uint32_t src = gates[prod].in0;
+            resolveNot(src);
+            wireRoot[w] = wireRoot[src];
+            wireInv[w] = wireInv[src] ^ 1u;
+        } else {
+            wireRoot[w] = w;
+            wireInv[w] = 0;
+        }
+    };
+    for (uint32_t w = 0; w < numWires; ++w) resolveNot(w);
+
+    std::vector<uint8_t> keepNotWire(numWires, 0);
+    for (uint32_t& w : outputWires) {
+        if (wireInv[w])
+            keepNotWire[w] = 1;
+        else
+            w = wireRoot[w];
+    }
+
+    std::vector<ParsedGate> optGates;
+    optGates.reserve(numGates);
+    for (size_t i = 0; i < numGates; ++i) {
+        ParsedGate pg = gates[i];
+        if (pg.isNot) continue;
+        if (pg.kind == cufhe::GateOpKind::MUX || pg.kind == cufhe::GateOpKind::NMUX) {
+            uint32_t s = pg.in0, t = pg.in1, f = pg.in2;
+            const bool invS = wireInv[s] != 0;
+            pg.in0 = wireRoot[s];
+            if (invS) std::swap(t, f);
+            const bool invT = wireInv[t] != 0;
+            const bool invF = wireInv[f] != 0;
+            if (invT && invF) {
+                pg.kind = (pg.kind == cufhe::GateOpKind::MUX)
+                    ? cufhe::GateOpKind::NMUX : cufhe::GateOpKind::MUX;
+                pg.in1 = wireRoot[t];
+                pg.in2 = wireRoot[f];
+            } else {
+                if (invT) { keepNotWire[t] = 1; pg.in1 = t; } else { pg.in1 = wireRoot[t]; }
+                if (invF) { keepNotWire[f] = 1; pg.in2 = f; } else { pg.in2 = wireRoot[f]; }
+            }
+        } else {
+            const bool inv0 = wireInv[pg.in0] != 0;
+            const bool inv1 = wireInv[pg.in1] != 0;
+            pg.kind = foldBinaryNot(pg.kind, inv0, inv1);
+            pg.in0 = wireRoot[pg.in0];
+            pg.in1 = wireRoot[pg.in1];
+        }
+        optGates.push_back(pg);
+    }
+    // Materialize only the remaining NOTs directly from their collapsed root wire.
+    for (uint32_t w = 0; w < numWires; ++w) {
+        if (!keepNotWire[w]) continue;
+        ParsedGate notGate;
+        notGate.isNot = true;
+        notGate.out = w;
+        notGate.in0 = wireRoot[w];
+        notGate.numIn = 1;
+        optGates.push_back(notGate);
+    }
+    gates.swap(optGates);
+    const size_t optNumGates = gates.size();
+
     // 2. Topological bootstrapping-depth levelization (NOT has 0 BR depth).
     std::vector<int> wireProducer(numWires, -1);
-    for (size_t i = 0; i < numGates; ++i)
+    for (size_t i = 0; i < optNumGates; ++i)
         wireProducer[gates[i].out] = static_cast<int>(i);
 
-    std::vector<int> gateBootLevel(numGates, -1);
-    std::vector<int> gateNotDepth(numGates, 0);
-    std::vector<uint8_t> visited(numGates, 0);
+    std::vector<int> gateBootLevel(optNumGates, -1);
+    std::vector<int> gateNotDepth(optNumGates, 0);
+    std::vector<uint8_t> visited(optNumGates, 0);
 
     std::function<void(size_t)> computeLevel = [&](size_t gi) {
         if (visited[gi] == 2) return;
@@ -251,11 +346,11 @@ void CufheppEvaluateCircuit(const YosysJSONparser::ParsedBC& netlist,
         gateNotDepth[gi] = pg.isNot ? maxNot : 0;
         visited[gi] = 2;
     };
-    for (size_t i = 0; i < numGates; ++i)
+    for (size_t i = 0; i < optNumGates; ++i)
         if (visited[i] == 0) computeLevel(i);
 
     int maxLevel = 0;
-    for (size_t i = 0; i < numGates; ++i) {
+    for (size_t i = 0; i < optNumGates; ++i) {
         const int lv = gateBootLevel[i] + (gates[i].isNot ? 0 : 1);
         if (lv > maxLevel) maxLevel = lv;
     }
@@ -266,7 +361,7 @@ void CufheppEvaluateCircuit(const YosysJSONparser::ParsedBC& netlist,
     std::vector<std::vector<cufhe::IndexedGateOp>> bootMuxWaves(maxLevel);
 
     bool hasWideWave = false;
-    for (size_t i = 0; i < numGates; ++i) {
+    for (size_t i = 0; i < optNumGates; ++i) {
         const auto& pg = gates[i];
         const int lv = gateBootLevel[i];
         if (pg.isNot) {
@@ -333,6 +428,41 @@ void CufheppEvaluateCircuit(const YosysJSONparser::ParsedBC& netlist,
         return off;
     };
 
+    // Precompute which GPUs ever read each wire (enables selective P2P sync).
+    std::vector<uint32_t> wireReadMask(numWires, 0u);
+    for (uint32_t w : outputWires) wireReadMask[w] |= 1u;
+    for (int lv = 0; lv <= maxLevel; ++lv) {
+        const bool hasGates = lv < maxLevel &&
+            (!bootBinaryWaves[lv].empty() || !bootMuxWaves[lv].empty());
+        const size_t totalBR = hasGates
+            ? (bootBinaryWaves[lv].size() + 2 * bootMuxWaves[lv].size())
+            : 0;
+        const bool wide = (ngpus >= 2 && totalBR > splitThresholdBR);
+        const uint32_t notMask = wide ? ((1u << ngpus) - 1u) : 1u;
+        for (const auto& sub : notSubWaves[lv])
+            for (const auto& op : sub) wireReadMask[op.in_idx] |= notMask;
+        if (!hasGates) continue;
+        const auto& bins = bootBinaryWaves[lv];
+        const auto& muxs = bootMuxWaves[lv];
+        const int activeGpus = wide ? ngpus : 1;
+        for (int g = 0; g < activeGpus; ++g) {
+            const uint32_t bit = 1u << g;
+            const size_t bStart = (bins.size() * g) / activeGpus;
+            const size_t bEnd = (bins.size() * (g + 1)) / activeGpus;
+            const size_t mStart = (muxs.size() * g) / activeGpus;
+            const size_t mEnd = (muxs.size() * (g + 1)) / activeGpus;
+            for (size_t i = bStart; i < bEnd; ++i) {
+                wireReadMask[bins[i].in0_idx] |= bit;
+                wireReadMask[bins[i].in1_idx] |= bit;
+            }
+            for (size_t i = mStart; i < mEnd; ++i) {
+                wireReadMask[muxs[i].in0_idx] |= bit;
+                wireReadMask[muxs[i].in1_idx] |= bit;
+                wireReadMask[muxs[i].in2_idx] |= bit;
+            }
+        }
+    }
+
     for (int lv = 0; lv <= maxLevel; ++lv) {
         auto& lp = plan[lv];
         const bool hasGates = lv < maxLevel &&
@@ -342,18 +472,25 @@ void CufheppEvaluateCircuit(const YosysJSONparser::ParsedBC& netlist,
             : 0;
         lp.wide = (ngpus >= 2 && totalBR > splitThresholdBR);
 
-        // Before entering a wide level, flush any wires produced solely on GPU 0.
+        // Before entering a wide level, flush only GPU-0 dirty wires actually read by peers.
         if (lp.wide && !gpu0DirtyWires.empty()) {
-            PeerSyncStep step;
-            step.src = 0;
-            step.count = static_cast<uint32_t>(gpu0DirtyWires.size());
-            step.srcIdxOffset = appendIdx(0, gpu0DirtyWires);
-            step.dstIdxOffset.assign(ngpus, 0);
-            for (int dst = 1; dst < ngpus; ++dst)
-                step.dstIdxOffset[dst] = appendIdx(dst, gpu0DirtyWires);
-            lp.preSync.push_back(std::move(step));
-            for (uint32_t w : gpu0DirtyWires) gpu0DirtyMark[w] = 0;
+            std::vector<uint32_t> needed;
+            needed.reserve(gpu0DirtyWires.size());
+            for (uint32_t w : gpu0DirtyWires) {
+                if ((wireReadMask[w] & ~1u) != 0u) needed.push_back(w);
+                gpu0DirtyMark[w] = 0;
+            }
             gpu0DirtyWires.clear();
+            if (!needed.empty()) {
+                PeerSyncStep step;
+                step.src = 0;
+                step.count = static_cast<uint32_t>(needed.size());
+                step.srcIdxOffset = appendIdx(0, needed);
+                step.dstIdxOffset.assign(ngpus, 0);
+                for (int dst = 1; dst < ngpus; ++dst)
+                    step.dstIdxOffset[dst] = appendIdx(dst, needed);
+                lp.preSync.push_back(std::move(step));
+            }
         }
 
         // NOT sub-waves: run on all GPUs if wide (keeps all GPUs identical), else GPU 0 only.
@@ -397,10 +534,15 @@ void CufheppEvaluateCircuit(const YosysJSONparser::ParsedBC& netlist,
             lp.gateSlices[g] = {off, nb, nm};
 
             if (lp.wide) {
+                const uint32_t peerMask = ~(1u << g);
                 std::vector<uint32_t> outs;
                 outs.reserve(nb + nm);
-                for (size_t i = bStart; i < bEnd; ++i) outs.push_back(bins[i].out_idx);
-                for (size_t i = mStart; i < mEnd; ++i) outs.push_back(muxs[i].out_idx);
+                for (size_t i = bStart; i < bEnd; ++i)
+                    if ((wireReadMask[bins[i].out_idx] & peerMask) != 0u)
+                        outs.push_back(bins[i].out_idx);
+                for (size_t i = mStart; i < mEnd; ++i)
+                    if ((wireReadMask[muxs[i].out_idx] & peerMask) != 0u)
+                        outs.push_back(muxs[i].out_idx);
                 if (!outs.empty()) {
                     PeerSyncStep step;
                     step.src = g;
@@ -426,7 +568,18 @@ void CufheppEvaluateCircuit(const YosysJSONparser::ParsedBC& netlist,
         }
     }
 
-    // Reserve output gather index slice on GPU 0.
+    // Reserve initial-input scatter index slice on all active GPUs, and output gather slice on GPU 0.
+    std::vector<uint32_t> initWires;
+    initWires.reserve(std::min(inputWires.size(), cipherin.size()) + dffQWires.size());
+    for (size_t i = 0; i < inputWires.size() && i < cipherin.size(); ++i)
+        initWires.push_back(inputWires[i]);
+    for (uint32_t w : dffQWires)
+        initWires.push_back(w);
+    std::vector<size_t> initIdxOffset(ngpus, 0);
+    if (!initWires.empty()) {
+        for (int g = 0; g < ngpus; ++g)
+            initIdxOffset[g] = appendIdx(g, initWires);
+    }
     const size_t outputIdxOffset = outputWires.empty() ? 0 : appendIdx(0, outputWires);
 
     // 4. Allocate GPU-resident buffers and upload plan + initial wires once.
@@ -481,22 +634,29 @@ void CufheppEvaluateCircuit(const YosysJSONparser::ParsedBC& netlist,
         }
     }
 
-    // Upload initial host inputs + zero-initialized DFF_Q wires once to all active GPUs.
-    std::vector<T> hostWires(size_t(numWires) * stride, T{0});
-    for (size_t i = 0; i < inputWires.size() && i < cipherin.size(); ++i)
-        std::copy(cipherin[i].begin(), cipherin[i].end(),
-                  hostWires.data() + size_t(inputWires[i]) * stride);
-    TFHEpp::TLWE<P> zeroCt{};
-    TFHEpp::HomCONSTANTZERO<P>(zeroCt);
-    for (uint32_t w : dffQWires)
-        std::copy(zeroCt.begin(), zeroCt.end(),
-                  hostWires.data() + size_t(w) * stride);
-
-    for (int g = 0; g < ngpus; ++g) {
-        cudaSetDevice(g);
-        cudaMemcpyAsync(gpus[g].dWires, hostWires.data(),
-                        hostWires.size() * sizeof(T),
-                        cudaMemcpyHostToDevice, gpus[g].stream);
+    // Upload ONLY initialized primary inputs + DFF_Q wires (avoiding one-shot
+    // cudaHostAlloc page-pinning overhead on small transfers).
+    std::vector<T> initHost;
+    if (!initWires.empty()) {
+        initHost.resize(initWires.size() * stride);
+        const size_t initBytes = initHost.size() * sizeof(T);
+        size_t pos = 0;
+        for (size_t i = 0; i < inputWires.size() && i < cipherin.size(); ++i, ++pos)
+            std::copy(cipherin[i].begin(), cipherin[i].end(),
+                      initHost.data() + pos * stride);
+        TFHEpp::TLWE<P> zeroCt{};
+        TFHEpp::HomCONSTANTZERO<P>(zeroCt);
+        for (size_t i = 0; i < dffQWires.size(); ++i, ++pos)
+            std::copy(zeroCt.begin(), zeroCt.end(),
+                      initHost.data() + pos * stride);
+        for (int g = 0; g < ngpus; ++g) {
+            cudaSetDevice(g);
+            cudaMemcpyAsync(gpus[g].dXferSend, initHost.data(), initBytes,
+                            cudaMemcpyHostToDevice, gpus[g].stream);
+            scatterTlweKernel<<<static_cast<uint32_t>(initWires.size()), 256, 0, gpus[g].stream>>>(
+                gpus[g].dWires, gpus[g].dXferSend, gpus[g].dIdx + initIdxOffset[g],
+                static_cast<uint32_t>(initWires.size()), stride);
+        }
     }
 
     std::vector<T> hostPeerStage;

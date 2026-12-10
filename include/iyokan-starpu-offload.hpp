@@ -146,6 +146,48 @@ inline void TangorStarpuHomMUXwoSE(TRLWE<typename brP::targetP>& output,
                                    evalKey);
 }
 
+template <class brP, class privksP>
+inline void TangorStarpuCircuitBootstrappingSubset(
+    TRGSWFFT<typename privksP::targetP>& output,
+    const TLWE<typename brP::domainP>& input, const EvalKey& evalKey)
+{
+    if constexpr (std::is_same_v<brP, lvl02param> &&
+                  std::is_same_v<privksP, lvl21param>) {
+        Tangor::runIyokanStarpuCircuitBootstrapSubset(output, input, evalKey);
+    } else {
+        CircuitBootstrappingSubset<brP, privksP>(output, input, evalKey);
+    }
+}
+
+template <class brP, class privksP>
+inline void TangorStarpuCircuitBootstrappingSubsetInv(
+    TRGSWFFT<typename privksP::targetP>& output,
+    const TLWE<typename brP::domainP>& input, const EvalKey& evalKey)
+{
+    if constexpr (std::is_same_v<brP, lvl02param> &&
+                  std::is_same_v<privksP, lvl21param>) {
+        Tangor::runIyokanStarpuCircuitBootstrapSubsetInv(output, input, evalKey);
+    } else {
+        CircuitBootstrappingSubsetInv<brP, privksP>(output, input, evalKey);
+    }
+}
+
+template <class brP, class privksP>
+inline void TangorStarpuCircuitBootstrappingSubsetWithInv(
+    TRGSWFFT<typename privksP::targetP>& outputNormal,
+    TRGSWFFT<typename privksP::targetP>& outputInverted,
+    const TLWE<typename brP::domainP>& input, const EvalKey& evalKey)
+{
+    if constexpr (std::is_same_v<brP, lvl02param> &&
+                  std::is_same_v<privksP, lvl21param>) {
+        Tangor::runIyokanStarpuCircuitBootstrapSubsetWithInv(
+            outputNormal, outputInverted, input, evalKey);
+    } else {
+        CircuitBootstrappingSubsetWithInv<brP, privksP>(
+            outputNormal, outputInverted, input, evalKey);
+    }
+}
+
 }  // namespace TFHEpp
 
 #define HomAND TangorStarpuHomAND
@@ -160,3 +202,6 @@ inline void TangorStarpuHomMUXwoSE(TRLWE<typename brP::targetP>& output,
 #define HomMUX TangorStarpuHomMUX
 #define CMUXFFT TangorStarpuCMUXFFT
 #define HomMUXwoSE TangorStarpuHomMUXwoSE
+#define CircuitBootstrappingSubset TangorStarpuCircuitBootstrappingSubset
+#define CircuitBootstrappingSubsetInv TangorStarpuCircuitBootstrappingSubsetInv
+#define CircuitBootstrappingSubsetWithInv TangorStarpuCircuitBootstrappingSubsetWithInv

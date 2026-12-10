@@ -199,5 +199,14 @@ std::shared_ptr<IyokanStarpuTask> runIyokanStarpuRamGateBootstrapBatch(
     const std::vector<IyokanTRLWE*>& outputs,
     const std::vector<IyokanTLWE>& inputs,
     const TFHEpp::EvalKey& evalKey);
+void runIyokanStarpuCircuitBootstrapSubset(IyokanTRGSWFFT& output,
+                                           const IyokanTLWE& input,
+                                           const TFHEpp::EvalKey& evalKey);
+void runIyokanStarpuCircuitBootstrapSubsetInv(IyokanTRGSWFFT& output,
+                                              const IyokanTLWE& input,
+                                              const TFHEpp::EvalKey& evalKey);
+void runIyokanStarpuCircuitBootstrapSubsetWithInv(
+    IyokanTRGSWFFT& outputNormal, IyokanTRGSWFFT& outputInverted,
+    const IyokanTLWE& input, const TFHEpp::EvalKey& evalKey);
 
 }  // namespace Tangor
