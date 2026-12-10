@@ -1,6 +1,6 @@
 #pragma once
 #include <xcl2.hpp>
-#include <tfhe++.hpp>
+#include "tangor_tfhe.hpp"
 #include <starpu.h>
 
 #define PC_NAME(n) n | XCL_MEM_TOPOLOGY

@@ -7,7 +7,7 @@
 
 // Include TFHEpp before defining the substitution macros so TFHEpp's own gate
 // declarations retain their original names.
-#include <tfhe++.hpp>
+#include "tangor_tfhe.hpp"
 
 #include <type_traits>
 

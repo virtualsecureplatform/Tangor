@@ -5,7 +5,7 @@
 #include <string>
 #include <vector>
 
-#include <tfhe++.hpp>
+#include "tangor_tfhe.hpp"
 
 namespace Tangor {
 
@@ -17,7 +17,7 @@ namespace Tangor {
 // tasks return after an asynchronous launch, so a deep logical queue is
 // required to keep the GPU busy without creating that many host threads.
 void configureIyokanStarpu(unsigned cpuWorkers, unsigned cudaDevices,
-                           unsigned frontendWorkers);
+                           unsigned frontendWorkers = 0);
 unsigned iyokanStarpuCPUWorkerCount();
 unsigned iyokanStarpuFrontendWorkerCount();
 bool iyokanStarpuUsesCuda();

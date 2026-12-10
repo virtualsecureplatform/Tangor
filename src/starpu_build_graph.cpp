@@ -27,7 +27,7 @@ starpu_data_handle_t search_pointer(
     const std::vector<uint>::const_iterator initerator = std::find(
         BCnetlist.input_vector.begin(), BCnetlist.input_vector.end(), id);
     const std::vector<uint>::const_iterator dffditerator = std::find(
-        BCnetlist.DFF_Q_vector.begin(), BCnetlist.DFF_D_vector.end(), id);
+        BCnetlist.DFF_D_vector.begin(), BCnetlist.DFF_D_vector.end(), id);
     const std::vector<uint>::const_iterator dffqiterator = std::find(
         BCnetlist.DFF_Q_vector.begin(), BCnetlist.DFF_Q_vector.end(), id);
     const std::vector<uint>::const_iterator wireiterator = std::find(

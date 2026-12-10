@@ -36,55 +36,6 @@ GateP::T* gatePointer(void* buffer)
     return reinterpret_cast<GateP::T*>(STARPU_VECTOR_GET_PTR(buffer));
 }
 
-struct CMUXBatchArguments {
-    unsigned count;
-    struct Operation {
-        unsigned output;
-        unsigned select;
-        unsigned whenTrue;
-        unsigned whenFalse;
-    } operations[1];
-};
-
-struct DevicePointerStorage {
-    size_t capacity = 0;
-    TFHEpp::lvl1param::T** outputs = nullptr;
-    const double** selectors = nullptr;
-    TFHEpp::lvl1param::T** whenTrue = nullptr;
-    TFHEpp::lvl1param::T** whenFalse = nullptr;
-};
-
-thread_local DevicePointerStorage cmuxPointerStorage;
-
-void ensureCMUXPointerStorage(size_t count)
-{
-    if (cmuxPointerStorage.capacity >= count) return;
-    cudaFree(cmuxPointerStorage.outputs);
-    cudaFree(cmuxPointerStorage.selectors);
-    cudaFree(cmuxPointerStorage.whenTrue);
-    cudaFree(cmuxPointerStorage.whenFalse);
-    cudaMalloc(&cmuxPointerStorage.outputs, count * sizeof(*cmuxPointerStorage.outputs));
-    cudaMalloc(&cmuxPointerStorage.selectors, count * sizeof(*cmuxPointerStorage.selectors));
-    cudaMalloc(&cmuxPointerStorage.whenTrue, count * sizeof(*cmuxPointerStorage.whenTrue));
-    cudaMalloc(&cmuxPointerStorage.whenFalse, count * sizeof(*cmuxPointerStorage.whenFalse));
-    cmuxPointerStorage.capacity = count;
-}
-
-void synchronizeExperimentalCMUX(cudaStream_t stream)
-{
-    const char* const synchronous =
-        std::getenv("TANGOR_EXPERIMENTAL_CUDA_CMUX_SYNCHRONOUS");
-    if (synchronous == nullptr || synchronous[0] != '1' ||
-        synchronous[1] != '\0')
-        return;
-    const cudaError_t status = cudaStreamSynchronize(stream);
-    if (status != cudaSuccess) {
-        std::cerr << "Tangor CUDA CMUX synchronization failed: "
-                  << cudaGetErrorString(status) << std::endl;
-        std::abort();
-    }
-}
-
 template <auto Bootstrap>
 void runBinaryBootstrap(void* buffers[], void*)
 {
@@ -181,87 +132,36 @@ void iyokanCufheppHomMUX(void* buffers[], void*)
         starpu_cuda_get_local_stream(), currentCudaDevice());
 }
 
-void iyokanCufheppCMUXFFT(void* buffers[], void*)
+void iyokanCufheppCMUXFFT(void*[], void*)
 {
-    auto* output = reinterpret_cast<TFHEpp::lvl1param::T*>(
-        STARPU_VARIABLE_GET_PTR(buffers[0]));
-    const auto* select = reinterpret_cast<const double*>(
-        STARPU_VARIABLE_GET_PTR(buffers[1]));
-    auto* whenTrue = reinterpret_cast<TFHEpp::lvl1param::T*>(
-        STARPU_VARIABLE_GET_PTR(buffers[2]));
-    auto* whenFalse = reinterpret_cast<TFHEpp::lvl1param::T*>(
-        STARPU_VARIABLE_GET_PTR(buffers[3]));
-    cufhe::CMUXTFHEppFFTkernel(
-        output, select, whenTrue, whenFalse, starpu_cuda_get_local_stream(),
-        currentCudaDevice());
-    synchronizeExperimentalCMUX(starpu_cuda_get_local_stream());
+    std::cerr << "Tangor experimental CUDA CMUX FFT is unavailable with this "
+                 "cuFHEpp revision; use the default CPU CMUX path."
+              << std::endl;
+    std::abort();
 }
 
-void iyokanCufheppCMUXFFTInPlaceTrue(void* buffers[], void*)
+void iyokanCufheppCMUXFFTInPlaceTrue(void*[], void*)
 {
-    auto* output = reinterpret_cast<TFHEpp::lvl1param::T*>(
-        STARPU_VARIABLE_GET_PTR(buffers[0]));
-    const auto* select = reinterpret_cast<const double*>(
-        STARPU_VARIABLE_GET_PTR(buffers[1]));
-    auto* whenFalse = reinterpret_cast<TFHEpp::lvl1param::T*>(
-        STARPU_VARIABLE_GET_PTR(buffers[2]));
-    cufhe::CMUXTFHEppFFTkernel(
-        output, select, output, whenFalse, starpu_cuda_get_local_stream(),
-        currentCudaDevice());
-    synchronizeExperimentalCMUX(starpu_cuda_get_local_stream());
+    std::cerr << "Tangor experimental CUDA CMUX FFT is unavailable with this "
+                 "cuFHEpp revision; use the default CPU CMUX path."
+              << std::endl;
+    std::abort();
 }
 
-void iyokanCufheppCMUXFFTInPlaceFalse(void* buffers[], void*)
+void iyokanCufheppCMUXFFTInPlaceFalse(void*[], void*)
 {
-    auto* output = reinterpret_cast<TFHEpp::lvl1param::T*>(
-        STARPU_VARIABLE_GET_PTR(buffers[0]));
-    const auto* select = reinterpret_cast<const double*>(
-        STARPU_VARIABLE_GET_PTR(buffers[1]));
-    auto* whenTrue = reinterpret_cast<TFHEpp::lvl1param::T*>(
-        STARPU_VARIABLE_GET_PTR(buffers[2]));
-    cufhe::CMUXTFHEppFFTkernel(
-        output, select, whenTrue, output, starpu_cuda_get_local_stream(),
-        currentCudaDevice());
-    synchronizeExperimentalCMUX(starpu_cuda_get_local_stream());
+    std::cerr << "Tangor experimental CUDA CMUX FFT is unavailable with this "
+                 "cuFHEpp revision; use the default CPU CMUX path."
+              << std::endl;
+    std::abort();
 }
 
-void iyokanCufheppCMUXFFTBatch(void* buffers[], void* clArg)
+void iyokanCufheppCMUXFFTBatch(void*[], void*)
 {
-    const auto& args = *static_cast<const CMUXBatchArguments*>(clArg);
-    std::vector<TFHEpp::lvl1param::T*> outputs(args.count);
-    std::vector<const double*> selectors(args.count);
-    std::vector<TFHEpp::lvl1param::T*> whenTrue(args.count);
-    std::vector<TFHEpp::lvl1param::T*> whenFalse(args.count);
-    for (unsigned i = 0; i < args.count; ++i) {
-        const auto& op = args.operations[i];
-        outputs[i] = reinterpret_cast<TFHEpp::lvl1param::T*>(
-            STARPU_VARIABLE_GET_PTR(buffers[op.output]));
-        selectors[i] = reinterpret_cast<const double*>(
-            STARPU_VARIABLE_GET_PTR(buffers[op.select]));
-        whenTrue[i] = reinterpret_cast<TFHEpp::lvl1param::T*>(
-            STARPU_VARIABLE_GET_PTR(buffers[op.whenTrue]));
-        whenFalse[i] = reinterpret_cast<TFHEpp::lvl1param::T*>(
-            STARPU_VARIABLE_GET_PTR(buffers[op.whenFalse]));
-    }
-    ensureCMUXPointerStorage(args.count);
-    const cudaStream_t stream = starpu_cuda_get_local_stream();
-    cudaMemcpyAsync(cmuxPointerStorage.outputs, outputs.data(),
-                    args.count * sizeof(*cmuxPointerStorage.outputs),
-                    cudaMemcpyHostToDevice, stream);
-    cudaMemcpyAsync(cmuxPointerStorage.selectors, selectors.data(),
-                    args.count * sizeof(*cmuxPointerStorage.selectors),
-                    cudaMemcpyHostToDevice, stream);
-    cudaMemcpyAsync(cmuxPointerStorage.whenTrue, whenTrue.data(),
-                    args.count * sizeof(*cmuxPointerStorage.whenTrue),
-                    cudaMemcpyHostToDevice, stream);
-    cudaMemcpyAsync(cmuxPointerStorage.whenFalse, whenFalse.data(),
-                    args.count * sizeof(*cmuxPointerStorage.whenFalse),
-                    cudaMemcpyHostToDevice, stream);
-    cufhe::CMUXTFHEppFFTBatchKernel(
-        cmuxPointerStorage.outputs, cmuxPointerStorage.selectors,
-        cmuxPointerStorage.whenTrue, cmuxPointerStorage.whenFalse, args.count,
-        stream, currentCudaDevice());
-    synchronizeExperimentalCMUX(stream);
+    std::cerr << "Tangor experimental CUDA CMUX FFT batch is unavailable with "
+                 "this cuFHEpp revision; use the default CPU CMUX path."
+              << std::endl;
+    std::abort();
 }
 
 }  // namespace Tangor

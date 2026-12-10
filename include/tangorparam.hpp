@@ -1,5 +1,5 @@
 #pragma once
-#include <tfhe++.hpp>
+#include "tangor_tfhe.hpp"
 
 namespace Tangor{
 #ifdef USE_M12

@@ -3,6 +3,7 @@
 #include<hogewrapper.hpp>
 #endif
 #include "tangorparam.hpp"
+#include "yosys-json-parser.hpp"
 #include <starpu.h>
 #include <type_traits>
 
@@ -13,6 +14,9 @@ extern TFHEpp::EvalKey ek;
 #ifdef USE_CUFHEPP
 bool CufheppInitialize(const TFHEpp::EvalKey& ek);
 void CufheppCleanUp();
+void CufheppEvaluateCircuit(const YosysJSONparser::ParsedBC& netlist,
+                            std::vector<TFHEpp::TLWE<P>>& cipherin,
+                            std::vector<TFHEpp::TLWE<P>>& cipherout);
 
 void CufheppHomNANDWrap(void *buffers[], void *cl_arg);
 void CufheppHomNORWrap(void *buffers[], void *cl_arg);

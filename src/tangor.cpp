@@ -47,7 +47,8 @@ int main (int argc, char* argv[]){
     }
 
 #ifdef USE_CUFHEPP
-    if (CufheppInitialize(ek))
+    const bool useCufhepp = CufheppInitialize(ek);
+    if (useCufhepp)
         std::cout << "Initialized cuFHEpp CUDA backend" << std::endl;
     else
         std::cout << "No StarPU CUDA worker found; using CPU codelets" << std::endl;
@@ -63,14 +64,28 @@ int main (int argc, char* argv[]){
     if (write_starpu_bound_lp)
         starpu_bound_start(1,0);
 
-	starpu_build_graph(BCnetlist,ek);
-    std::cout<<"Start"<<std::endl;
-    init = std::chrono::system_clock::now();
+#ifdef USE_CUFHEPP
+    const char* const forcePerGate = std::getenv("TANGOR_FORCE_STARPU_PER_GATE");
+    const bool useBatchedGpuCircuit =
+        useCufhepp &&
+        (forcePerGate == nullptr || forcePerGate[0] != '1' || forcePerGate[1] != '\0');
+    if (useBatchedGpuCircuit) {
+        std::cout << "Start" << std::endl;
+        init = std::chrono::system_clock::now();
+        CufheppEvaluateCircuit(BCnetlist, cipherin, cipherout);
+        end = std::chrono::system_clock::now();
+    } else
+#endif
+    {
+        starpu_build_graph(BCnetlist,ek);
+        std::cout<<"Start"<<std::endl;
+        init = std::chrono::system_clock::now();
 
-	starpu_task_wait_for_all();
-    starpu_sync_outputs_to_host();
+        starpu_task_wait_for_all();
+        starpu_sync_outputs_to_host();
 
-    end = std::chrono::system_clock::now();
+        end = std::chrono::system_clock::now();
+    }
     if (write_starpu_bound_lp)
         starpu_bound_stop();
 
