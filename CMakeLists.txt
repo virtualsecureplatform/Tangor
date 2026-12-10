@@ -232,7 +232,6 @@ set(ENABLE_TUTORIAL OFF CACHE BOOL "Build TFHEpp tutorial" FORCE)
 # between Tangor CPU workers, CUDA workers, and Iyokan without conversion.
 set(USE_SPQLIOS_INTL OFF CACHE BOOL
     "Use TFHEpp's split Fourier layout for CPU/CUDA archive compatibility" FORCE)
-set(USE_AVX512 OFF CACHE BOOL "Use AVX512 ver. SPQLIOS")
 if(TANGOR_TFHEPP_SOURCE_DIR)
     if(TANGOR_USE_CUFHEPP_STARPU)
         message(FATAL_ERROR "USE_CUFHEPP requires cuFHEpp's nested TFHEpp; unset TANGOR_TFHEPP_SOURCE_DIR.")

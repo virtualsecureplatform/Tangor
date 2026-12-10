@@ -2295,7 +2295,16 @@ void configureIyokanStarpu(unsigned cpuWorkers, unsigned cudaDevices,
             "Tangor's StarPU worker configuration is already active");
     configuredCpuWorkers = cpuWorkers;
     configuredCudaDevices = cudaDevices;
+#ifdef USE_CUFHEPP
+    const unsigned minGpuFrontend =
+        cudaDevices == 0 ? 0u
+                         : parsePositiveEnvOrDefault("TANGOR_FRONTEND_WORKERS",
+                                                     frontendWorkers);
+    configuredFrontendWorkers =
+        std::max({cpuWorkers, frontendWorkers, minGpuFrontend});
+#else
     configuredFrontendWorkers = std::max(cpuWorkers, frontendWorkers);
+#endif
 #ifdef USE_CUFHEPP
     // A CUDA-capable StarPU codelet otherwise has both CPU and CUDA
     // implementations available.  Before its history model is calibrated,
