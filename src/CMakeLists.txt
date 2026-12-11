@@ -1,3 +1,48 @@
+# Reusable Tangor CKKS-based homomorphic RAM library (CPU + optional CUDA)
+set(tangor_ckks_ram_sources tangor_ckks_ram.cpp)
+if(TANGOR_USE_CUFHEPP_STARPU)
+    list(APPEND tangor_ckks_ram_sources tangor_ckks_ram_gpu.cu)
+endif()
+add_library(tangor_ckks_ram STATIC ${tangor_ckks_ram_sources})
+target_include_directories(tangor_ckks_ram
+    PUBLIC ${PROJECT_SOURCE_DIR}/include
+    PRIVATE "${TANGOR_TFHEPP_EFFECTIVE_SOURCE_DIR}/thirdparties/cereal/include")
+target_link_libraries(tangor_ckks_ram PUBLIC tfhe++ Threads::Threads)
+if(OpenMP_FOUND)
+    target_link_libraries(tangor_ckks_ram PUBLIC OpenMP::OpenMP_CXX)
+endif()
+if(TANGOR_USE_CUFHEPP_STARPU)
+    find_package(CUDAToolkit REQUIRED)
+    target_link_libraries(tangor_ckks_ram PUBLIC cufhe_gpu CUDA::cudart)
+    target_include_directories(tangor_ckks_ram PRIVATE
+        "${TANGOR_CUFHEPP_SOURCE_DIR}"
+        "${TANGOR_CUFHEPP_SOURCE_DIR}/include")
+    target_compile_definitions(tangor_ckks_ram PUBLIC USE_CUFHEPP)
+    set_target_properties(tangor_ckks_ram PROPERTIES
+        CUDA_SEPARABLE_COMPILATION ON
+        CUDA_RESOLVE_DEVICE_SYMBOLS OFF)
+endif()
+
+add_executable(tangor-tutti-keygen tangor_tutti_keygen.cpp)
+target_link_libraries(tangor-tutti-keygen PRIVATE tangor_ckks_ram)
+target_include_directories(tangor-tutti-keygen PRIVATE
+    "${TANGOR_TFHEPP_EFFECTIVE_SOURCE_DIR}/thirdparties/cereal/include")
+set_target_properties(tangor-tutti-keygen PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+
+add_executable(test_tangor_ckks_ram
+    "${PROJECT_SOURCE_DIR}/test/test_tangor_ckks_ram.cpp")
+target_link_libraries(test_tangor_ckks_ram PRIVATE tangor_ckks_ram)
+target_include_directories(test_tangor_ckks_ram PRIVATE
+    "${TANGOR_TFHEPP_EFFECTIVE_SOURCE_DIR}/thirdparties/cereal/include")
+if(TANGOR_USE_CUFHEPP_STARPU)
+    target_include_directories(test_tangor_ckks_ram PRIVATE
+        "${TANGOR_CUFHEPP_SOURCE_DIR}"
+        "${TANGOR_CUFHEPP_SOURCE_DIR}/include")
+endif()
+set_target_properties(test_tangor_ckks_ram PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+
 if(TANGOR_USE_BUNDLED_STARPU OR STARPU_FOUND)
 set(tangor_sources tangor.cpp yosys-json-parser.cpp starpu_build_graph.cpp wrappedcodelets.cpp)
 
@@ -13,7 +58,7 @@ add_executable(tangor
   ${tangor_sources}
   )
 
-target_link_libraries(tangor PRIVATE tfhe++)
+target_link_libraries(tangor PRIVATE tfhe++ tangor_ckks_ram)
 if(USE_HOGE)
 find_package(OpenCL REQUIRED)
 target_link_libraries(tangor PRIVATE xcl2 rt)
@@ -80,17 +125,19 @@ if(TANGOR_BUILD_KVSP_COMPAT)
         "${TANGOR_IYOKAN_COMPAT_SOURCE_DIR}/main.cpp"
         "${TANGOR_IYOKAN_COMPAT_SOURCE_DIR}/iyokan.cpp"
         "${TANGOR_IYOKAN_COMPAT_SOURCE_DIR}/iyokan_plain.cpp"
-        "${TANGOR_IYOKAN_COMPAT_SOURCE_DIR}/iyokan_tfhepp.cpp"
+        iyokan_tfhepp_tangor.cpp
         "${TANGOR_IYOKAN_COMPAT_SOURCE_DIR}/error.cpp"
         ${tangor_iyokan_compat_objects})
     target_compile_options(iyokan PRIVATE -Wall -Wextra -Wno-sign-compare)
     target_link_libraries(iyokan PRIVATE
         tfhe++
+        tangor_ckks_ram
         Threads::Threads
         OpenMP::OpenMP_CXX
         Backward::Backward
         spdlog::spdlog)
     target_include_directories(iyokan PRIVATE
+        "${PROJECT_SOURCE_DIR}/include"
         "${TANGOR_IYOKAN_COMPAT_SOURCE_DIR}"
         "${TANGOR_IYOKAN_COMPAT_THIRDPARTY_DIR}/picojson"
         "${TANGOR_IYOKAN_COMPAT_THIRDPARTY_DIR}/ThreadPool"
@@ -142,13 +189,16 @@ if(TANGOR_BUILD_KVSP_COMPAT)
         foreach(tangor_iyokan_offload_source IN ITEMS
                 main.cpp
                 iyokan.cpp
-                iyokan_tfhepp.cpp
                 iyokan_cufhe.cpp)
             set_source_files_properties(
                 "${TANGOR_IYOKAN_COMPAT_SOURCE_DIR}/${tangor_iyokan_offload_source}"
                 PROPERTIES COMPILE_OPTIONS
                 "-include;${PROJECT_SOURCE_DIR}/include/iyokan-starpu-offload.hpp")
         endforeach()
+        set_source_files_properties(
+            "${CMAKE_CURRENT_SOURCE_DIR}/iyokan_tfhepp_tangor.cpp"
+            PROPERTIES COMPILE_OPTIONS
+            "-include;${PROJECT_SOURCE_DIR}/include/iyokan-starpu-offload.hpp")
         if(TANGOR_USE_BUNDLED_STARPU)
             add_dependencies(iyokan tangor_starpu_external)
             target_link_libraries(iyokan PRIVATE tangor_starpu::starpu)

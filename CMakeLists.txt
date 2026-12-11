@@ -227,11 +227,12 @@ endif()
 set(ENABLE_TEST OFF CACHE BOOL "Build TFHEpp tests" FORCE)
 set(ENABLE_BENCHMARK OFF CACHE BOOL "Build TFHEpp benchmarks" FORCE)
 set(ENABLE_TUTORIAL OFF CACHE BOOL "Build TFHEpp tutorial" FORCE)
-# cuFHEpp consumes TFHEpp's split Fourier layout. Use that layout in CPU-only
-# builds too, so one evaluation key and one encrypted ROM/RAM packet can move
-# between Tangor CPU workers, CUDA workers, and Iyokan without conversion.
-set(USE_SPQLIOS_INTL OFF CACHE BOOL
-    "Use TFHEpp's split Fourier layout for CPU/CUDA archive compatibility" FORCE)
+# Match cuFHEpp and TFHEpp's default interleaved SPQLIOS layout. Interleaved
+# SPQLIOS is required for exact multi-limb 64-bit digit FFT rescaling in CKKS
+# TUTTI bootstrapping and keeps CPU/CUDA evaluation keys consistent across
+# Tangor's CPU workers, CUDA workers, and iyokan-packet.
+option(USE_SPQLIOS_INTL
+    "Use TFHEpp's interleaved SPQLIOS FFT layout (required for CKKS TUTTI RAM)" ON)
 if(TANGOR_TFHEPP_SOURCE_DIR)
     if(TANGOR_USE_CUFHEPP_STARPU)
         message(FATAL_ERROR "USE_CUFHEPP requires cuFHEpp's nested TFHEpp; unset TANGOR_TFHEPP_SOURCE_DIR.")

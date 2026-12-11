@@ -17,9 +17,11 @@ Tangor uses `thirdparties/cuFHEpp` for the TFHEpp checkout at
 library for the CPU path.
 
 The default TFHE configuration is Block Binary keys with Subset Keys
-(`USE_BLOCK_BINARY=ON`, `USE_SUBSET_KEY=ON`). Regenerate secret/evaluation
-keys, encrypted packets, and snapshots after upgrading, since artifacts made
-with the former defaults are not compatible.
+(`USE_BLOCK_BINARY=ON`, `USE_SUBSET_KEY=ON`) and interleaved SPQLIOS FFT
+(`USE_SPQLIOS_INTL=ON`, matching `cuFHEpp`/`TFHEpp` and required for CKKS TUTTI
+bootstrapping). Regenerate secret/evaluation keys, encrypted packets, and
+snapshots after upgrading, since artifacts made with the former defaults
+(including split-Fourier `-DUSE_SPQLIOS_INTL=OFF` builds) are not compatible.
 
 ## KVSP compatibility
 
@@ -51,13 +53,14 @@ Tangor schedules the KVSP gate dependency graph with StarPU. In CUDA mode,
 StarPU owns each gate's read/write dependency while an event-driven cuFHEpp
 stream pool evaluates the bootstrap and releases the dependent task only after
 the result is back on the host. This provides SM-scale CUDA concurrency without
-one host thread per CUDA stream. ROM/RAM cell refresh uses the same CUDA-pool
-model. The ROM/RAM FFT CMUX tree remains a TFHEpp CPU operation, matching
-Iyokan's proven path; `TANGOR_EXPERIMENTAL_CUDA_CMUX=1` is retained only for
-kernel-integration development. No TFHE parameters are changed for runtime
-compatibility. CPU and CUDA builds both use the split Fourier archive layout,
+one host thread per CUDA stream. By default, built-in `ram` modules use
+Tangor's CKKS TUTTI / GPU-resident homomorphic RAM engine (see below), while
+`TANGOR_RAM_BACKEND=legacy` selects the original Iyokan CPU-CMUX + StarPU
+RAM-refresh path. ROM evaluation remains on the proven TFHEpp CPU CMUX path.
+No TFHE parameters are changed for runtime compatibility. CPU and CUDA builds
+both use the same Fourier archive layout (`USE_SPQLIOS_INTL=ON` by default),
 so keys and encrypted ROM/RAM packets are portable across Tangor, Iyokan, and
-KVSP.
+KVSP builds configured with matching `USE_SPQLIOS_INTL`.
 
 Tangor accepts KVSP's Iyokan CMake cache variables, so KVSP can use Tangor as
 its source directory without renaming build flags:
@@ -108,11 +111,71 @@ threshold. A partial batch launches immediately—the dispatcher does not delay
 ready work merely to fill it. Binary and MUX launches share the same
 two-blocks-per-SM device budget.
 
-RAM-write CMUX chunking is available for performance experiments through
-`IYOKAN_RAM_CMUX_CHUNK_SIZE`. A positive value groups that many contiguous RAM
-words into one CPU task and submits their GPU refreshes as one aggregate task;
-`0` selects the original one-task-per-word graph and is the default. The RAM
-read reduction tree is unchanged.
+RAM-write CMUX chunking is available for performance experiments with
+`TANGOR_RAM_BACKEND=legacy` through `IYOKAN_RAM_CMUX_CHUNK_SIZE`. A positive
+value groups that many contiguous RAM words into one CPU task and submits their
+GPU refreshes as one aggregate task; `0` selects the original one-task-per-word
+graph and is the default. The RAM read reduction tree is unchanged.
+
+## CKKS TUTTI Homomorphic RAM
+
+Tangor integrates `cuFHEpp`'s CKKS-based TUTTI homomorphic RAM bootstrapping
+(`CKKSTuttiBooleanGpuLL13` on CUDA and `TFHEpp::CKKSTuttiBooleanRefresh` on CPU)
+for both standalone library consumers (`include/tangor_ckks_ram.hpp`, target
+`tangor_ckks_ram`) and the KVSP-compatible `iyokan` evaluator.
+
+On CUDA GPUs, Tangor keeps all multi-bit RAM `TRLWE` cells resident in device
+memory, evaluates multi-bit read/write CMUX and demux trees with exact 2-prime
+NTTs across all data bit-planes in parallel (sharing a single address
+`CircuitBootstrappingSubsetBatch`), and refreshes all cells in 4096-cell CKKS
+TUTTI batches (parallelized across multiple GPUs when more than one batch is
+present).
+
+### Generating a TUTTI refresh key
+
+Generate the companion TUTTI refresh key from an existing TFHEpp secret key
+using `tangor-tutti-keygen`:
+
+```sh
+./build/bin/tangor-tutti-keygen -i secret.key -o eval.key.tutti
+```
+
+When `iyokan tfhe --evalkey eval.key ...` runs, Tangor automatically looks for:
+
+1. `TANGOR_TUTTI_KEY` (if set in the environment), or
+2. the sidecar file `<evalkey>.tutti` (e.g., `eval.key.tutti`).
+
+If neither exists, `iyokan` automatically falls back to GPU-resident TFHE
+bootstrapping (`gpu_tfhe` when `--enable-gpu` is set) or CPU TFHE (`cpu_tfhe`)
+without requiring any CLI changes.
+
+### Selecting the RAM backend
+
+Override backend selection with `TANGOR_RAM_BACKEND`:
+
+- `auto` (default): `gpu_tutti` (GPU + TUTTI key) → `gpu_tfhe` (GPU without TUTTI key) → `cpu_tutti` (CPU + TUTTI key) → `cpu_tfhe` (CPU fallback).
+- `ckks` / `tutti` / `gpu_tutti`: require CKKS TUTTI GPU bootstrapping (falls back to `cpu_tutti` only when requested via `ckks`/`tutti` on CPU-only runs).
+- `gpu_tfhe`: GPU-resident NTT CMUX/demux trees with TFHE `BlindRotate` refresh (no TUTTI key required).
+- `cpu_tutti`: CPU demux + `TFHEpp::CKKSTuttiBooleanRefresh`.
+- `cpu_tfhe`: CPU demux + OpenMP TFHE `BlindRotate` refresh.
+- `legacy`: original Iyokan CPU-CMUX + StarPU per-word RAM network.
+
+### Standalone verification and benchmark
+
+Build and run `test_tangor_ckks_ram [num_gpus] [run_cpu_tests]` to verify key
+serialization, edge cases, multi-bit multi-lane RAM correctness, and GPU/CPU
+timings:
+
+```sh
+# 1 GPU + CPU TUTTI/TFHE tests
+./build/bin/test_tangor_ckks_ram 1 1
+
+# 2 GPUs (GPU-only)
+./build/bin/test_tangor_ckks_ram 2 0
+
+# CPU-only build
+./build/bin/test_tangor_ckks_ram 0 1
+```
 
 ### StarPU diagnostics
 

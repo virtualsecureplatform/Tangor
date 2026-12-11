@@ -20,6 +20,7 @@ void configureIyokanStarpu(unsigned cpuWorkers, unsigned cudaDevices,
                            unsigned frontendWorkers = 0);
 unsigned iyokanStarpuCPUWorkerCount();
 unsigned iyokanStarpuFrontendWorkerCount();
+unsigned iyokanStarpuCudaDeviceCount();
 bool iyokanStarpuUsesCuda();
 enum class IyokanProfileKind {
     CpuCmuxChain,

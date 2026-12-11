@@ -1,4 +1,5 @@
 #include "iyokan-starpu-codelets.hpp"
+#include "tangor_ckks_ram.hpp"
 
 #include <array>
 #include <atomic>
@@ -2360,6 +2361,12 @@ unsigned iyokanStarpuCPUWorkerCount()
     return configuredCpuWorkers;
 }
 
+unsigned iyokanStarpuCudaDeviceCount()
+{
+    std::lock_guard<std::mutex> lock(backendMutex);
+    return configuredCudaDevices;
+}
+
 bool iyokanStarpuUsesCuda()
 {
     std::lock_guard<std::mutex> lock(backendMutex);
@@ -2550,7 +2557,10 @@ void shutdownIyokanStarpu()
         hasPersistentVariableHandles.store(false, std::memory_order_release);
     }
 #ifdef USE_CUFHEPP
+    shutdownCkksRamRuntime();
     cleanupIyokanCufhepp();
+#else
+    shutdownCkksRamRuntime();
 #endif
     currentEvalKey = nullptr;
     starpu_shutdown();
