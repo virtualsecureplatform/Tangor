@@ -118,7 +118,7 @@ public:
 private:
     std::shared_ptr<State> state_;
 
-    friend void beginIyokanStarpuCapture(int, const std::string&);
+    friend void beginIyokanStarpuCapture(int, const std::string&, int);
     friend std::shared_ptr<IyokanStarpuTask> endIyokanStarpuCapture();
     friend void runIyokanStarpuBinaryGate(IyokanBinaryGate, IyokanTLWE&,
                                           const IyokanTLWE&,
@@ -137,7 +137,8 @@ private:
 // gate calls enqueue one StarPU task and return immediately; outside this
 // scope the public gate API retains its synchronous behaviour.
 void beginIyokanStarpuCapture(int nodeId = -1,
-                              const std::string& kind = std::string());
+                              const std::string& kind = std::string(),
+                              int priority = 0);
 std::shared_ptr<IyokanStarpuTask> endIyokanStarpuCapture();
 void synchronizeIyokanStarpuCapture();
 

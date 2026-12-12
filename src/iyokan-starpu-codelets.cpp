@@ -206,6 +206,7 @@ std::vector<unsigned> criticalGateBlockBudgets;
 std::vector<unsigned> criticalRamBlockBudgets;
 thread_local int captureCriticalNodeId = -1;
 thread_local std::string captureCriticalKind;
+thread_local int captureGatePriority = 0;
 
 #ifdef TANGOR_HAS_CUPTI
 struct RawCudaActivity {
@@ -550,6 +551,16 @@ struct GateBootstrapJob {
     std::uint64_t criticalOperationId = 0;
     int criticalNodeId = -1;
     std::string criticalKind;
+    int priority = 0;
+    std::uint64_t seq = 0;
+};
+
+struct GateBootstrapJobLess {
+    bool operator()(const GateBootstrapJob& a, const GateBootstrapJob& b) const
+    {
+        if (a.priority != b.priority) return a.priority < b.priority;
+        return a.seq > b.seq;
+    }
 };
 
 struct MuxWoSEJob {
@@ -596,7 +607,7 @@ public:
             gate, output, first, second, third, state,
             now, {}, state->criticalQueuedAt,
             state->criticalOperationId, state->criticalNodeId,
-            state->criticalKind};
+            state->criticalKind, captureGatePriority, 0};
         if (iyokanRuntimeProfileEnabled())
             gateProfileKindCounts[static_cast<size_t>(gate)].fetch_add(
                 1, std::memory_order_relaxed);
@@ -604,7 +615,10 @@ public:
         {
             std::lock_guard<std::mutex> lock(queueMutex_);
             const size_t cost = (gate == IyokanBinaryGate::MUX) ? 2 : 1;
+            job.seq = nextGateSeq_++;
             gateJobs_.push_back(std::move(job));
+            std::push_heap(gateJobs_.begin(), gateJobs_.end(),
+                           GateBootstrapJobLess{});
             pendingGateBR_ += cost;
             lastGateArrival_ = now;
             if (iyokanRuntimeProfileEnabled())
@@ -999,8 +1013,12 @@ private:
             totalSm += sm;
             if (sm < minSm) minSm = sm;
         }
-        maxGateBatchBR_ = parsePositiveEnvOrDefault("TANGOR_CUDA_BATCH_MAX_BR", 432);
-        preQueueMinBR_ = std::min<unsigned>(maxGateBatchBR_, 216u);
+        // One full GPU wave (2 * SM blocks on A100 = 216 BRs) maximizes SM
+        // occupancy while minimizing critical-path batch turnaround latency
+        // when gateJobs_ is priority-ordered by RANKU.
+        maxGateBatchBR_ = parsePositiveEnvOrDefault("TANGOR_CUDA_BATCH_MAX_BR",
+                                                    2u * minSm);
+        preQueueMinBR_ = std::min<unsigned>(maxGateBatchBR_, 2u * minSm);
         gateCoalesceGapUs_ = parseNonNegativeEnvOrDefault("TANGOR_CUDA_BATCH_COALESCE_US", 0);
         gateCoalesceMaxUs_ = parseNonNegativeEnvOrDefault(
             "TANGOR_CUDA_BATCH_COALESCE_MAX_US",
@@ -1098,8 +1116,10 @@ private:
                 const size_t cost = isMux ? 2 : 1;
                 if (usedBR + cost > budgetBR && (takenBin + takenMux) > 0)
                     break;
-                slot.gateJobs.push_back(std::move(gateJobs_.front()));
-                gateJobs_.pop_front();
+                std::pop_heap(gateJobs_.begin(), gateJobs_.end(),
+                              GateBootstrapJobLess{});
+                slot.gateJobs.push_back(std::move(gateJobs_.back()));
+                gateJobs_.pop_back();
                 pendingGateBR_ -= cost;
                 usedBR += cost;
                 if (isMux) ++takenMux;
@@ -1539,7 +1559,8 @@ private:
     std::mutex mutex_;
     std::mutex queueMutex_;
     std::condition_variable ready_;
-    std::deque<GateBootstrapJob> gateJobs_;
+    std::vector<GateBootstrapJob> gateJobs_;
+    std::uint64_t nextGateSeq_ = 0;
     std::deque<RamBootstrapJob> ramJobs_;
     std::deque<MuxWoSEJob> muxWoSEJobs_;
     std::deque<CircuitBootstrapJob> cbJobs_;
@@ -1648,8 +1669,22 @@ void ensureStarpuRuntime()
 
         starpu_conf config{};
         starpu_conf_init(&config);
-        if (configuredCpuWorkers > 0)
-            config.ncpus = static_cast<int>(configuredCpuWorkers);
+        if (configuredCpuWorkers > 0) {
+            unsigned starpuCpuWorkers = configuredCpuWorkers;
+#ifdef USE_CUFHEPP
+            if (configuredCudaDevices > 0 && cudaGatePoolEnabled &&
+                std::getenv("STARPU_NCPU") == nullptr) {
+                // StarPU CPU workers busy-poll by default. In CUDA gate-pool
+                // mode, gate bootstraps and CKKS RAM run outside StarPU CPU
+                // workers; occupying all host cores with StarPU busy-spin
+                // workers starves the CUDA dispatchers and frontend loop.
+                const unsigned cap = parsePositiveEnvOrDefault(
+                    "TANGOR_GPU_STARPU_CPU_WORKERS", 8u);
+                starpuCpuWorkers = std::min(starpuCpuWorkers, cap);
+            }
+#endif
+            config.ncpus = static_cast<int>(starpuCpuWorkers);
+        }
         config.ncuda = static_cast<int>(configuredCudaDevices);
         if (std::getenv("STARPU_SCHED") == nullptr)
             config.sched_policy_name = cudaGatePoolEnabled ? "eager" : "dmdas";
@@ -2600,7 +2635,7 @@ void IyokanStarpuTask::synchronizeOutput() const
         throw std::runtime_error("Tangor could not synchronize a StarPU output");
 }
 
-void beginIyokanStarpuCapture(int nodeId, const std::string& kind)
+void beginIyokanStarpuCapture(int nodeId, const std::string& kind, int priority)
 {
     if (captureActive)
         throw std::runtime_error("Tangor nested an Iyokan StarPU capture");
@@ -2610,6 +2645,7 @@ void beginIyokanStarpuCapture(int nodeId, const std::string& kind)
     capturedTask.reset();
     captureCriticalNodeId = nodeId;
     captureCriticalKind = kind;
+    captureGatePriority = priority;
     captureProfileActive = iyokanRuntimeProfileEnabled();
     if (captureProfileActive) {
         captureProfileStart = ProfileClock::now();
@@ -2631,6 +2667,7 @@ std::shared_ptr<IyokanStarpuTask> endIyokanStarpuCapture()
     captureActive = false;
     captureCriticalNodeId = -1;
     captureCriticalKind.clear();
+    captureGatePriority = 0;
     return std::move(capturedTask);
 }
 
