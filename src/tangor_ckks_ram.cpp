@@ -5,6 +5,7 @@
 #include <cereal/types/vector.hpp>
 
 #include <algorithm>
+#include <bit>
 #include <cctype>
 #include <chrono>
 #include <cstdlib>
@@ -32,18 +33,75 @@ std::string toLowerCopy(const char* raw)
     return out;
 }
 
+constexpr std::size_t kRns32MinAutoSlots = 1024;
+constexpr std::size_t kRns32MaxSlots = 16384;
+
+std::size_t validateRns32Slots(std::size_t slots, const char* context)
+{
+    if (slots == 0 || slots > kRns32MaxSlots || !std::has_single_bit(slots)) {
+        throw std::invalid_argument(
+            std::string(context) +
+            " must be a power of 2 in [1, 16384], got " +
+            std::to_string(slots));
+    }
+    return slots;
+}
+
+std::size_t parseRns32EnvSlots()
+{
+    const char* const raw = std::getenv("TANGOR_RNS32_SLOTS");
+    if (raw == nullptr || raw[0] == '\0') return 0;
+    char* end = nullptr;
+    const unsigned long long parsed = std::strtoull(raw, &end, 10);
+    if (end == raw || *end != '\0' || parsed == 0 || parsed > kRns32MaxSlots ||
+        !std::has_single_bit(static_cast<std::size_t>(parsed))) {
+        throw std::runtime_error(
+            "Invalid TANGOR_RNS32_SLOTS value '" + std::string(raw) +
+            "' (expected a power of 2 in [1, 16384])");
+    }
+    return static_cast<std::size_t>(parsed);
+}
+
+bool parseRns32CudaGraphEnabled()
+{
+    const char* const raw = std::getenv("TANGOR_RNS32_CUDA_GRAPH");
+    if (raw == nullptr || raw[0] == '\0') return true;
+    const std::string value = toLowerCopy(raw);
+    return !(value == "0" || value == "false" || value == "off" ||
+             value == "no");
+}
+
+std::size_t computeAutoRns32Slots(std::size_t totalCells)
+{
+    // A single A100 refreshes up to 16,384 cells in 6.7–12.3 ms via one RNS32
+    // CUDA Graph pass, which is faster than paying PCIe peer transfer overhead
+    // to split <= 16,384 cells across multiple GPUs and leaves peer GPUs free
+    // for circuit gates. Multi-GPU fan-out engages automatically when
+    // totalCells > 16,384 (or when TANGOR_RNS32_SLOTS explicitly requests a
+    // smaller batch size).
+    if (totalCells <= kRns32MinAutoSlots) return kRns32MinAutoSlots;
+    const std::size_t rounded = std::bit_ceil(totalCells);
+    return std::min(rounded, kRns32MaxSlots);
+}
+
 #ifdef TFHEPP_HAS_EXTENDED_MULTILIMB_PARAMS
-struct GlobalTuttiRuntime {
+struct GlobalCkksRuntime {
     std::mutex mutex;
     std::string evalKeyPath;
     TuttiRefreshKeyHandle keyHandle;
     bool autoLoadAttempted = false;
     std::string autoLoadedPath;
+
+    bool hasRns32Key = false;
+    TFHEpp::Key<TFHEpp::lvl1param> rns32Lvl1Key{};
+    std::size_t rns32ExplicitMaxSlots = 0;
+    bool rns32AutoLoadAttempted = false;
+    std::string rns32AutoLoadedPath;
 };
 
-GlobalTuttiRuntime& runtimeState()
+GlobalCkksRuntime& runtimeState()
 {
-    static GlobalTuttiRuntime state;
+    static GlobalCkksRuntime state;
     return state;
 }
 
@@ -324,15 +382,32 @@ CkksRamBackend configuredCkksRamBackend()
     if (raw == nullptr || raw[0] == '\0') return CkksRamBackend::Auto;
     const std::string value = toLowerCopy(raw);
     if (value == "auto") return CkksRamBackend::Auto;
-    if (value == "ckks" || value == "tutti") {
+    if (value == "rns32" || value == "gpu_rns32" || value == "rns32_ckks" ||
+        value == "gpu_rns32_ckks") {
+        return CkksRamBackend::GpuRns32;
+    }
+    if (value == "ckks") {
+#ifdef USE_CUFHEPP
+        if (hasCkksRamRns32Key() || !resolveRns32SecretKeyPath().empty())
+            return CkksRamBackend::GpuRns32;
+        return CkksRamBackend::GpuTutti;
+#else
+        return CkksRamBackend::CpuTutti;
+#endif
+    }
+    if (value == "tutti") {
 #ifdef USE_CUFHEPP
         return CkksRamBackend::GpuTutti;
 #else
         return CkksRamBackend::CpuTutti;
 #endif
     }
-    if (value == "gpu_tutti" || value == "gpu_ckks")
+    if (value == "gpu_ckks") {
+        if (hasCkksRamRns32Key() || !resolveRns32SecretKeyPath().empty())
+            return CkksRamBackend::GpuRns32;
         return CkksRamBackend::GpuTutti;
+    }
+    if (value == "gpu_tutti") return CkksRamBackend::GpuTutti;
     if (value == "gpu_tfhe") return CkksRamBackend::GpuTfhe;
     if (value == "cpu_tutti" || value == "cpu_ckks")
         return CkksRamBackend::CpuTutti;
@@ -340,14 +415,15 @@ CkksRamBackend configuredCkksRamBackend()
     if (value == "legacy") return CkksRamBackend::Legacy;
     throw std::runtime_error(
         "Unknown TANGOR_RAM_BACKEND value '" + std::string(raw) +
-        "' (expected auto, ckks, tutti, gpu_tutti, gpu_tfhe, cpu_tutti, "
-        "cpu_tfhe, or legacy)");
+        "' (expected auto, ckks, rns32, gpu_rns32, tutti, gpu_tutti, "
+        "gpu_tfhe, cpu_tutti, cpu_tfhe, or legacy)");
 }
 
 const char* ckksRamBackendName(CkksRamBackend backend)
 {
     switch (backend) {
     case CkksRamBackend::Auto: return "auto";
+    case CkksRamBackend::GpuRns32: return "gpu_rns32";
     case CkksRamBackend::GpuTutti: return "gpu_tutti";
     case CkksRamBackend::GpuTfhe: return "gpu_tfhe";
     case CkksRamBackend::CpuTutti: return "cpu_tutti";
@@ -367,6 +443,14 @@ std::string resolveTuttiRefreshKeyPath(const std::string& evalKeyPath)
         std::error_code ec;
         if (std::filesystem::exists(sidecar, ec)) return sidecar;
     }
+    return {};
+}
+
+std::string resolveRns32SecretKeyPath()
+{
+    const char* const envPath = std::getenv("TANGOR_RNS32_SECRET_KEY");
+    if (envPath != nullptr && envPath[0] != '\0')
+        return std::string(envPath);
     return {};
 }
 
@@ -581,16 +665,181 @@ unsigned ckksRamTuttiGpuCount()
 #endif
 }
 
+void initializeCkksRamRns32Key(const TFHEpp::SecretKey& sk,
+                               unsigned cudaDevices, std::size_t maxSlots)
+{
+    initializeCkksRamRns32Key(sk.key.getSubset<TFHEpp::lvl1param>(),
+                              cudaDevices, maxSlots);
+}
+
+void initializeCkksRamRns32Key(const TFHEpp::Key<TFHEpp::lvl1param>& lvl1Key,
+                               unsigned cudaDevices, std::size_t maxSlots)
+{
+    const std::size_t envSlots = parseRns32EnvSlots();
+    const std::size_t explicitSlots =
+        (maxSlots > 0) ? validateRns32Slots(maxSlots, "RNS32 maxSlots")
+                       : envSlots;
+
+    auto& state = runtimeState();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    state.rns32Lvl1Key = lvl1Key;
+    state.hasRns32Key = true;
+    state.rns32ExplicitMaxSlots = explicitSlots;
+    state.rns32AutoLoadAttempted = true;
+#ifdef USE_CUFHEPP
+    detail::clearRns32GpuState();
+    if (cudaDevices > 0 && explicitSlots > 0) {
+        detail::initializeRns32Gpus(state.rns32Lvl1Key, cudaDevices,
+                                    explicitSlots,
+                                    parseRns32CudaGraphEnabled());
+    }
+#else
+    (void)cudaDevices;
+#endif
+}
+
+bool initializeCkksRamRns32KeyFromFile(const std::string& secretKeyPath,
+                                       unsigned cudaDevices,
+                                       std::size_t maxSlots)
+{
+    if (secretKeyPath.empty()) return false;
+    TFHEpp::SecretKey sk;
+    {
+        std::ifstream ifs(secretKeyPath, std::ios::binary);
+        if (!ifs) {
+            throw std::runtime_error("Could not open RNS32 secret key file: " +
+                                     secretKeyPath);
+        }
+        cereal::PortableBinaryInputArchive ar(ifs);
+        ar(sk);
+    }
+    initializeCkksRamRns32Key(sk, cudaDevices, maxSlots);
+    auto& state = runtimeState();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    state.rns32AutoLoadedPath = secretKeyPath;
+    return true;
+}
+
+bool ensureCkksRamRns32RuntimeLocked(GlobalCkksRuntime& state,
+                                     unsigned cudaDevices,
+                                     std::size_t desiredSlots,
+                                     std::size_t totalCellsHint)
+{
+    if (!state.hasRns32Key) {
+        if (state.rns32AutoLoadAttempted) return false;
+        state.rns32AutoLoadAttempted = true;
+        const std::string path = resolveRns32SecretKeyPath();
+        if (path.empty()) return false;
+        TFHEpp::SecretKey sk;
+        {
+            std::ifstream ifs(path, std::ios::binary);
+            if (!ifs) {
+                throw std::runtime_error(
+                    "Could not open TANGOR_RNS32_SECRET_KEY file: " + path);
+            }
+            cereal::PortableBinaryInputArchive ar(ifs);
+            ar(sk);
+        }
+        state.rns32Lvl1Key = sk.key.getSubset<TFHEpp::lvl1param>();
+        state.hasRns32Key = true;
+        state.rns32ExplicitMaxSlots = parseRns32EnvSlots();
+        state.rns32AutoLoadedPath = path;
+    }
+
+#ifdef USE_CUFHEPP
+    if (cudaDevices > 0) {
+        std::size_t targetSlots = state.rns32ExplicitMaxSlots;
+        if (targetSlots == 0) {
+            if (desiredSlots > 0) {
+                targetSlots = std::min(
+                    kRns32MaxSlots,
+                    std::bit_ceil(std::max<std::size_t>(1, desiredSlots)));
+            }
+            else if (detail::hasRns32GpuState()) {
+                targetSlots = detail::rns32GpuStateMaxSlots();
+            }
+            else {
+                targetSlots = kRns32MaxSlots;
+            }
+        }
+        unsigned neededGpus = cudaDevices;
+        if (totalCellsHint > 0) {
+            const std::size_t numChunks =
+                (totalCellsHint + targetSlots - 1) / targetSlots;
+            neededGpus = std::min<unsigned>(
+                cudaDevices,
+                static_cast<unsigned>(std::max<std::size_t>(1, numChunks)));
+        }
+        detail::ensureRns32GpuEngines(state.rns32Lvl1Key, neededGpus,
+                                      targetSlots,
+                                      parseRns32CudaGraphEnabled());
+    }
+    return true;
+#else
+    (void)cudaDevices;
+    (void)desiredSlots;
+    (void)totalCellsHint;
+    return false;
+#endif
+}
+
+bool ensureCkksRamRns32Runtime(unsigned cudaDevices, std::size_t desiredSlots)
+{
+    auto& state = runtimeState();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    return ensureCkksRamRns32RuntimeLocked(state, cudaDevices, desiredSlots, 0);
+}
+
+bool hasCkksRamRns32Key()
+{
+    auto& state = runtimeState();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    return state.hasRns32Key;
+}
+
+bool hasCkksRamRns32Gpu()
+{
+#ifdef USE_CUFHEPP
+    return detail::hasRns32GpuState();
+#else
+    return false;
+#endif
+}
+
+unsigned ckksRamRns32GpuCount()
+{
+#ifdef USE_CUFHEPP
+    return detail::rns32GpuStateDeviceCount();
+#else
+    return 0;
+#endif
+}
+
+std::size_t ckksRamRns32MaxSlots()
+{
+#ifdef USE_CUFHEPP
+    return detail::rns32GpuStateMaxSlots();
+#else
+    return 0;
+#endif
+}
+
 void shutdownCkksRamRuntime()
 {
     auto& state = runtimeState();
     std::lock_guard<std::mutex> lock(state.mutex);
 #ifdef USE_CUFHEPP
     detail::clearTuttiGpuState();
+    detail::clearRns32GpuState();
 #endif
     state.keyHandle = TuttiRefreshKeyHandle();
     state.autoLoadAttempted = false;
     state.autoLoadedPath.clear();
+    state.rns32Lvl1Key.fill(0);
+    state.hasRns32Key = false;
+    state.rns32ExplicitMaxSlots = 0;
+    state.rns32AutoLoadAttempted = false;
+    state.rns32AutoLoadedPath.clear();
 }
 
 struct CkksHomomorphicRam::Impl {
@@ -625,17 +874,36 @@ CkksHomomorphicRam::CkksHomomorphicRam(std::size_t addressWidth,
     impl_->dataWidth = dataWidth;
     impl_->wrenWidth = wrenWidth;
 
-    const bool hasTutti = ensureCkksRamTuttiRuntime(cudaDevices);
+    const std::size_t totalCells = dataWidth * impl_->cells;
+    const std::size_t autoRns32Slots = computeAutoRns32Slots(totalCells);
+    auto ensureRns32ForThisRam = [&]() {
+        auto& state = runtimeState();
+        std::lock_guard<std::mutex> lock(state.mutex);
+        return ensureCkksRamRns32RuntimeLocked(state, cudaDevices,
+                                               autoRns32Slots, totalCells);
+    };
+
     CkksRamBackend resolved = backend;
+    bool hasRns32 = false;
+    bool hasTutti = false;
+
     if (resolved == CkksRamBackend::Auto) {
 #ifdef USE_CUFHEPP
         if (cudaDevices > 0) {
-            resolved = hasTutti ? CkksRamBackend::GpuTutti
-                                : CkksRamBackend::GpuTfhe;
+            hasRns32 = ensureRns32ForThisRam();
+            if (hasRns32) {
+                resolved = CkksRamBackend::GpuRns32;
+            }
+            else {
+                hasTutti = ensureCkksRamTuttiRuntime(cudaDevices);
+                resolved = hasTutti ? CkksRamBackend::GpuTutti
+                                    : CkksRamBackend::GpuTfhe;
+            }
         }
         else
 #endif
         {
+            hasTutti = ensureCkksRamTuttiRuntime(0);
             resolved = hasTutti ? CkksRamBackend::CpuTutti
                                 : CkksRamBackend::CpuTfhe;
         }
@@ -646,12 +914,40 @@ CkksHomomorphicRam::CkksHomomorphicRam(std::size_t addressWidth,
             "CkksHomomorphicRam cannot be constructed with Legacy backend");
     }
 
+    if (resolved == CkksRamBackend::GpuRns32) {
+#ifdef USE_CUFHEPP
+        if (cudaDevices == 0) {
+            throw std::runtime_error(
+                "GPU RNS32 CKKS RAM backend requires at least 1 CUDA device");
+        }
+        if (!hasRns32) {
+            hasRns32 = ensureRns32ForThisRam();
+        }
+        if (!hasRns32) {
+            throw std::runtime_error(
+                "GPU RNS32 CKKS RAM backend requested, but no RNS32 secret key "
+                "was configured. Call Tangor::initializeCkksRamRns32Key(sk, "
+                "numGpus) or set TANGOR_RNS32_SECRET_KEY=/path/to/secret.key.");
+        }
+#else
+        throw std::runtime_error(
+            "GPU RNS32 CKKS RAM backend requires a USE_CUFHEPP=ON build");
+#endif
+    }
+
     if (resolved == CkksRamBackend::GpuTutti ||
         resolved == CkksRamBackend::GpuTfhe) {
 #ifdef USE_CUFHEPP
         if (cudaDevices == 0) {
-            if (backend == CkksRamBackend::GpuTutti && hasTutti) {
-                resolved = CkksRamBackend::CpuTutti;
+            if (backend == CkksRamBackend::GpuTutti) {
+                hasTutti = ensureCkksRamTuttiRuntime(0);
+                if (hasTutti) {
+                    resolved = CkksRamBackend::CpuTutti;
+                }
+                else {
+                    throw std::runtime_error(
+                        "GPU CKKS RAM backend requested with 0 CUDA devices");
+                }
             }
             else {
                 throw std::runtime_error(
@@ -659,8 +955,15 @@ CkksHomomorphicRam::CkksHomomorphicRam(std::size_t addressWidth,
             }
         }
 #else
-        if (backend == CkksRamBackend::GpuTutti && hasTutti) {
-            resolved = CkksRamBackend::CpuTutti;
+        if (backend == CkksRamBackend::GpuTutti) {
+            hasTutti = ensureCkksRamTuttiRuntime(0);
+            if (hasTutti) {
+                resolved = CkksRamBackend::CpuTutti;
+            }
+            else {
+                throw std::runtime_error(
+                    "GPU CKKS RAM backend requires a USE_CUFHEPP=ON build");
+            }
         }
         else {
             throw std::runtime_error(
@@ -669,23 +972,36 @@ CkksHomomorphicRam::CkksHomomorphicRam(std::size_t addressWidth,
 #endif
     }
 
-    if ((resolved == CkksRamBackend::GpuTutti ||
-         resolved == CkksRamBackend::CpuTutti) &&
-        !hasTutti) {
-        throw std::runtime_error(
-            "TUTTI CKKS RAM backend requested, but no TUTTI Boolean refresh "
-            "key was found. Generate one with `tangor-tutti-keygen -i "
-            "secret.key -o <eval.key>.tutti` or set TANGOR_TUTTI_KEY.");
+    if (resolved == CkksRamBackend::GpuTutti ||
+        resolved == CkksRamBackend::CpuTutti) {
+        if (!hasTutti) {
+            hasTutti = ensureCkksRamTuttiRuntime(
+                resolved == CkksRamBackend::GpuTutti ? cudaDevices : 0);
+        }
+        if (!hasTutti) {
+            throw std::runtime_error(
+                "TUTTI CKKS RAM backend requested, but no TUTTI Boolean "
+                "refresh key was found. Generate one with `tangor-tutti-keygen "
+                "-i secret.key -o <eval.key>.tutti` or set TANGOR_TUTTI_KEY.");
+        }
     }
 
     impl_->activeBackend = resolved;
 
-    if (resolved == CkksRamBackend::GpuTutti ||
+    if (resolved == CkksRamBackend::GpuRns32 ||
+        resolved == CkksRamBackend::GpuTutti ||
         resolved == CkksRamBackend::GpuTfhe) {
 #ifdef USE_CUFHEPP
+        const auto mode =
+            (resolved == CkksRamBackend::GpuRns32)
+                ? detail::GpuRamRefreshMode::Rns32
+                : ((resolved == CkksRamBackend::GpuTutti)
+                       ? detail::GpuRamRefreshMode::Tutti
+                       : detail::GpuRamRefreshMode::Tfhe);
+        const std::size_t rns32Slots =
+            (resolved == CkksRamBackend::GpuRns32) ? ckksRamRns32MaxSlots() : 0;
         impl_->gpuRam = std::make_unique<detail::GpuMultiBitRam>(
-            addressWidth, dataWidth, wrenWidth,
-            resolved == CkksRamBackend::GpuTutti, cudaDevices);
+            addressWidth, dataWidth, wrenWidth, mode, cudaDevices, rns32Slots);
 #endif
     }
     else {
@@ -830,6 +1146,27 @@ bool ensureCkksRamTuttiRuntime(unsigned) { return false; }
 bool hasCkksRamTuttiKey() { return false; }
 bool hasCkksRamTuttiGpu() { return false; }
 unsigned ckksRamTuttiGpuCount() { return 0; }
+void initializeCkksRamRns32Key(const TFHEpp::SecretKey&, unsigned, std::size_t)
+{
+    throw std::runtime_error(
+        "TFHEpp extended multilimb parameters are unavailable");
+}
+void initializeCkksRamRns32Key(const TFHEpp::Key<TFHEpp::lvl1param>&, unsigned,
+                               std::size_t)
+{
+    throw std::runtime_error(
+        "TFHEpp extended multilimb parameters are unavailable");
+}
+bool initializeCkksRamRns32KeyFromFile(const std::string&, unsigned,
+                                       std::size_t)
+{
+    return false;
+}
+bool ensureCkksRamRns32Runtime(unsigned, std::size_t) { return false; }
+bool hasCkksRamRns32Key() { return false; }
+bool hasCkksRamRns32Gpu() { return false; }
+unsigned ckksRamRns32GpuCount() { return 0; }
+std::size_t ckksRamRns32MaxSlots() { return 0; }
 void shutdownCkksRamRuntime() {}
 
 struct CkksHomomorphicRam::Impl {};

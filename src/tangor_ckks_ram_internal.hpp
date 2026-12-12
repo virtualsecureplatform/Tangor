@@ -27,10 +27,27 @@ struct TuttiRefreshKeyHandle::Impl {
 #ifdef USE_CUFHEPP
 namespace detail {
 
+enum class GpuRamRefreshMode {
+    Rns32,
+    Tutti,
+    Tfhe,
+};
+
 void uploadTuttiKeyToGpus(const TuttiRefreshKey& key, unsigned cudaDevices);
 void clearTuttiGpuState();
 bool hasTuttiGpuState();
 unsigned tuttiGpuStateDeviceCount();
+
+void initializeRns32Gpus(const TFHEpp::Key<TFHEpp::lvl1param>& lvl1Key,
+                         unsigned cudaDevices, std::size_t maxSlots,
+                         bool useCudaGraph);
+void ensureRns32GpuEngines(const TFHEpp::Key<TFHEpp::lvl1param>& lvl1Key,
+                           unsigned cudaDevices, std::size_t maxSlots,
+                           bool useCudaGraph);
+void clearRns32GpuState();
+bool hasRns32GpuState();
+unsigned rns32GpuStateDeviceCount();
+std::size_t rns32GpuStateMaxSlots();
 
 class GpuMultiBitRam {
 public:
@@ -38,7 +55,8 @@ public:
     using Cell = CkksHomomorphicRam::Cell;
 
     GpuMultiBitRam(std::size_t addressWidth, std::size_t dataWidth,
-                   std::size_t wrenWidth, bool useTutti, unsigned cudaDevices);
+                   std::size_t wrenWidth, GpuRamRefreshMode refreshMode,
+                   unsigned cudaDevices, std::size_t rns32MaxSlots = 0);
     ~GpuMultiBitRam();
 
     GpuMultiBitRam(const GpuMultiBitRam&) = delete;

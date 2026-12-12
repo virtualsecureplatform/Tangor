@@ -54,7 +54,7 @@ StarPU owns each gate's read/write dependency while an event-driven cuFHEpp
 stream pool evaluates the bootstrap and releases the dependent task only after
 the result is back on the host. This provides SM-scale CUDA concurrency without
 one host thread per CUDA stream. By default, built-in `ram` modules use
-Tangor's CKKS TUTTI / GPU-resident homomorphic RAM engine (see below), while
+Tangor's CKKS (RNS32 / TUTTI) / GPU-resident homomorphic RAM engine (see below), while
 `TANGOR_RAM_BACKEND=legacy` selects the original Iyokan CPU-CMUX + StarPU
 RAM-refresh path. ROM evaluation remains on the proven TFHEpp CPU CMUX path.
 No TFHE parameters are changed for runtime compatibility. CPU and CUDA builds
@@ -117,24 +117,54 @@ value groups that many contiguous RAM words into one CPU task and submits their
 GPU refreshes as one aggregate task; `0` selects the original one-task-per-word
 graph and is the default. The RAM read reduction tree is unchanged.
 
-## CKKS TUTTI Homomorphic RAM
+## CKKS Homomorphic RAM (RNS32 Discrete-CKKS & TUTTI)
 
-Tangor integrates `cuFHEpp`'s CKKS-based TUTTI homomorphic RAM bootstrapping
-(`CKKSTuttiBooleanGpuLL13` on CUDA and `TFHEpp::CKKSTuttiBooleanRefresh` on CPU)
+Tangor integrates `cuFHEpp`'s CKKS-based homomorphic RAM bootstrapping engines
 for both standalone library consumers (`include/tangor_ckks_ram.hpp`, target
-`tangor_ckks_ram`) and the KVSP-compatible `iyokan` evaluator.
+`tangor_ckks_ram`) and the KVSP-compatible `iyokan` evaluator:
+
+- **Native 32-bit RNS Discrete-CKKS (`gpu_rns32`)**: `cufhe::CKKSRns32BooleanGpu`
+  refreshes up to **16,384** Boolean cells in a single CUDA Graph pass at
+  $N = 16384$ (128-bit MATZOV security, $\le 2^{-40}$ failure probability).
+- **TUTTI CKKS (`gpu_tutti` / `cpu_tutti`)**: `cufhe::CKKSTuttiBooleanGpuLL13`
+  on CUDA and `TFHEpp::CKKSTuttiBooleanRefresh` on CPU refresh up to 4,096
+  Boolean cells per batch using a serializable evaluation-side refresh key.
 
 On CUDA GPUs, Tangor keeps all multi-bit RAM `TRLWE` cells resident in device
 memory, evaluates multi-bit read/write CMUX and demux trees with exact 2-prime
 NTTs across all data bit-planes in parallel (sharing a single address
-`CircuitBootstrappingSubsetBatch`), and refreshes all cells in 4096-cell CKKS
-TUTTI batches (parallelized across multiple GPUs when more than one batch is
-present).
+`CircuitBootstrappingSubsetBatch`), and refreshes all cells in RNS32 (up to
+16,384 cells/batch) or TUTTI (4,096 cells/batch) CKKS batches, parallelized
+across multiple GPUs when multiple batches are active.
+
+### Using the RNS32 Discrete-CKKS backend
+
+`cuFHEpp`'s current `CKKSRns32BooleanGpu` API builds its GPU packing,
+bootstrapping, and subring-switch keys directly from the TFHEpp `lvl1param`
+secret key (no separate serialized RNS32 evaluation-key archive is exposed yet).
+In standalone code, call `Tangor::initializeCkksRamRns32Key(sk, numGpus)`. For
+`iyokan`, opt in explicitly by pointing `TANGOR_RNS32_SECRET_KEY` at the TFHEpp
+secret key archive (Tangor never auto-discovers secret keys silently):
+
+```sh
+TANGOR_RAM_BACKEND=rns32 TANGOR_RNS32_SECRET_KEY=secret.key \
+  ./build/bin/iyokan tfhe --enable-gpu --num-gpu 2 --evalkey eval.key ...
+```
+
+Optional RNS32 tuning environment variables:
+
+- `TANGOR_RNS32_SLOTS`: force a power-of-2 batch size in `[1, 16384]` (default
+  auto-sizes to a single pass up to 16,384 cells clamped to `[1024, 16384]`,
+  avoiding PCIe peer-transfer overhead and fanning out across GPUs when total
+  cells exceed the batch size).
+- `TANGOR_RNS32_CUDA_GRAPH`: `1` (default) captures the full pack + bootstrap +
+  subring-switch + extract pipeline into a CUDA Graph; set `0` to run eager
+  kernels.
 
 ### Generating a TUTTI refresh key
 
-Generate the companion TUTTI refresh key from an existing TFHEpp secret key
-using `tangor-tutti-keygen`:
+When the evaluator must not hold the secret key, generate a companion TUTTI
+refresh key from an existing TFHEpp secret key using `tangor-tutti-keygen`:
 
 ```sh
 ./build/bin/tangor-tutti-keygen -i secret.key -o eval.key.tutti
@@ -142,10 +172,11 @@ using `tangor-tutti-keygen`:
 
 When `iyokan tfhe --evalkey eval.key ...` runs, Tangor automatically looks for:
 
-1. `TANGOR_TUTTI_KEY` (if set in the environment), or
-2. the sidecar file `<evalkey>.tutti` (e.g., `eval.key.tutti`).
+1. `TANGOR_RNS32_SECRET_KEY` (if explicitly set in the environment, for `gpu_rns32`),
+2. `TANGOR_TUTTI_KEY` (if set in the environment, for `gpu_tutti` / `cpu_tutti`), or
+3. the sidecar file `<evalkey>.tutti` (e.g., `eval.key.tutti`).
 
-If neither exists, `iyokan` automatically falls back to GPU-resident TFHE
+If none are configured, `iyokan` automatically falls back to GPU-resident TFHE
 bootstrapping (`gpu_tfhe` when `--enable-gpu` is set) or CPU TFHE (`cpu_tfhe`)
 without requiring any CLI changes.
 
@@ -153,18 +184,20 @@ without requiring any CLI changes.
 
 Override backend selection with `TANGOR_RAM_BACKEND`:
 
-- `auto` (default): `gpu_tutti` (GPU + TUTTI key) → `gpu_tfhe` (GPU without TUTTI key) → `cpu_tutti` (CPU + TUTTI key) → `cpu_tfhe` (CPU fallback).
-- `ckks` / `tutti` / `gpu_tutti`: require CKKS TUTTI GPU bootstrapping (falls back to `cpu_tutti` only when requested via `ckks`/`tutti` on CPU-only runs).
-- `gpu_tfhe`: GPU-resident NTT CMUX/demux trees with TFHE `BlindRotate` refresh (no TUTTI key required).
+- `auto` (default): `gpu_rns32` (GPU + RNS32 key) → `gpu_tutti` (GPU + TUTTI key) → `gpu_tfhe` (GPU fallback) → `cpu_tutti` (CPU + TUTTI key) → `cpu_tfhe` (CPU fallback).
+- `rns32` / `gpu_rns32` / `rns32_ckks` / `gpu_rns32_ckks`: require native 32-bit RNS Discrete-CKKS GPU bootstrapping (`CKKSRns32BooleanGpu`).
+- `ckks` / `gpu_ckks`: require CKKS GPU bootstrapping (prefers `gpu_rns32` when configured, otherwise `gpu_tutti`; `ckks` falls back to `cpu_tutti` on CPU-only runs).
+- `tutti` / `gpu_tutti`: require CKKS TUTTI GPU bootstrapping (`tutti` falls back to `cpu_tutti` on CPU-only runs).
+- `gpu_tfhe`: GPU-resident NTT CMUX/demux trees with TFHE `BlindRotate` refresh (no CKKS key required).
 - `cpu_tutti`: CPU demux + `TFHEpp::CKKSTuttiBooleanRefresh`.
 - `cpu_tfhe`: CPU demux + OpenMP TFHE `BlindRotate` refresh.
 - `legacy`: original Iyokan CPU-CMUX + StarPU per-word RAM network.
 
 ### Standalone verification and benchmark
 
-Build and run `test_tangor_ckks_ram [num_gpus] [run_cpu_tests]` to verify key
-serialization, edge cases, multi-bit multi-lane RAM correctness, and GPU/CPU
-timings:
+Build and run `test_tangor_ckks_ram [num_gpus] [run_cpu_tests]` to verify RNS32
+and TUTTI key loading/serialization, edge cases, multi-bit multi-lane RAM
+correctness (including 16,384-cell and multi-chunk RAMs), and GPU/CPU timings:
 
 ```sh
 # 1 GPU + CPU TUTTI/TFHE tests

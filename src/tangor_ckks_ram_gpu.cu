@@ -4,6 +4,7 @@
     !defined(CUFHE_USE_HIP)
 
 #include <include/bootstrap_gpu.cuh>
+#include <include/ckks_rns32_gpu.cuh>
 #include <include/ckks_tutti_gpu.cuh>
 #include <include/ckks_tutti_rns_gpu.cuh>
 #include <include/error_gpu.cuh>
@@ -58,6 +59,60 @@ SharedTuttiGpuPool& tuttiGpuPool()
 {
     static SharedTuttiGpuPool pool;
     return pool;
+}
+
+// ---------------------------------------------------------------------------
+// Shared per-GPU CKKSRns32BooleanGpu instances (native 32-bit RNS CKKS)
+// ---------------------------------------------------------------------------
+struct Rns32EngineSet {
+    unsigned deviceCount = 0;
+    std::size_t maxSlots = 0;
+    bool useCudaGraph = true;
+    std::vector<std::unique_ptr<cufhe::CKKSRns32BooleanGpu>> engines;
+    std::vector<std::unique_ptr<std::mutex>> deviceMutexes;
+    std::vector<const void*> lastOutPtr;
+    std::vector<const void*> lastInPtr;
+    std::vector<std::size_t> lastCount;
+};
+
+struct SharedRns32GpuPool {
+    std::mutex initMutex;
+    std::shared_ptr<Rns32EngineSet> current;
+};
+
+SharedRns32GpuPool& rns32GpuPool()
+{
+    static SharedRns32GpuPool pool;
+    return pool;
+}
+
+// CKKSRns32BooleanGpu uses cudaStreamCaptureModeGlobal when capturing a new
+// CUDA Graph; serialize any uncached capture across the process.
+std::mutex& rns32GraphCaptureMutex()
+{
+    static std::mutex m;
+    return m;
+}
+
+void runRns32RefreshLocked(Rns32EngineSet& set, unsigned gpuIdx,
+                           uint32_t* dOutTrlwe, const uint32_t* dInTlwe,
+                           std::size_t count, cudaStream_t stream)
+{
+    const bool needsCapture =
+        set.useCudaGraph && (set.lastOutPtr[gpuIdx] != dOutTrlwe ||
+                             set.lastInPtr[gpuIdx] != dInTlwe ||
+                             set.lastCount[gpuIdx] != count);
+    if (needsCapture) {
+        std::lock_guard<std::mutex> capLock(rns32GraphCaptureMutex());
+        set.engines[gpuIdx]->refreshDeviceToTRLWE(
+            dOutTrlwe, dInTlwe, kLvl1Stride, count, nullptr, stream);
+        set.lastOutPtr[gpuIdx] = dOutTrlwe;
+        set.lastInPtr[gpuIdx] = dInTlwe;
+        set.lastCount[gpuIdx] = count;
+    } else {
+        set.engines[gpuIdx]->refreshDeviceToTRLWE(
+            dOutTrlwe, dInTlwe, kLvl1Stride, count, nullptr, stream);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -791,13 +846,98 @@ unsigned tuttiGpuStateDeviceCount()
     return pool.deviceCount;
 }
 
+void initializeRns32Gpus(const TFHEpp::Key<TFHEpp::lvl1param>& lvl1Key,
+                         unsigned cudaDevices, std::size_t maxSlots,
+                         bool useCudaGraph)
+{
+    int available = 0;
+    CuSafeCall(cudaGetDeviceCount(&available));
+    if (available <= 0 || cudaDevices == 0)
+        throw std::runtime_error("No CUDA device available for RNS32 CKKS");
+    const unsigned count =
+        std::min<unsigned>(cudaDevices, static_cast<unsigned>(available));
+
+    auto set = std::make_shared<Rns32EngineSet>();
+    set->deviceCount = count;
+    set->maxSlots = maxSlots;
+    set->useCudaGraph = useCudaGraph;
+    set->engines.reserve(count);
+    set->deviceMutexes.reserve(count);
+    set->lastOutPtr.assign(count, nullptr);
+    set->lastInPtr.assign(count, nullptr);
+    set->lastCount.assign(count, 0);
+
+    if (count > 1) enablePeerAccessBetweenGpus(count);
+    for (unsigned d = 0; d < count; ++d) {
+        set->engines.push_back(std::make_unique<cufhe::CKKSRns32BooleanGpu>(
+            lvl1Key, maxSlots, useCudaGraph, static_cast<int>(d)));
+        set->deviceMutexes.push_back(std::make_unique<std::mutex>());
+    }
+
+    auto& pool = rns32GpuPool();
+    std::lock_guard<std::mutex> lock(pool.initMutex);
+    pool.current = std::move(set);
+}
+
+void ensureRns32GpuEngines(const TFHEpp::Key<TFHEpp::lvl1param>& lvl1Key,
+                           unsigned cudaDevices, std::size_t maxSlots,
+                           bool useCudaGraph)
+{
+    int available = 0;
+    CuSafeCall(cudaGetDeviceCount(&available));
+    if (available <= 0 || cudaDevices == 0)
+        throw std::runtime_error("No CUDA device available for RNS32 CKKS");
+    const unsigned count =
+        std::min<unsigned>(cudaDevices, static_cast<unsigned>(available));
+
+    {
+        auto& pool = rns32GpuPool();
+        std::lock_guard<std::mutex> lock(pool.initMutex);
+        if (pool.current && pool.current->deviceCount >= count &&
+            pool.current->maxSlots == maxSlots &&
+            pool.current->useCudaGraph == useCudaGraph) {
+            return;
+        }
+    }
+    initializeRns32Gpus(lvl1Key, count, maxSlots, useCudaGraph);
+}
+
+void clearRns32GpuState()
+{
+    auto& pool = rns32GpuPool();
+    std::lock_guard<std::mutex> lock(pool.initMutex);
+    pool.current.reset();
+}
+
+bool hasRns32GpuState()
+{
+    auto& pool = rns32GpuPool();
+    std::lock_guard<std::mutex> lock(pool.initMutex);
+    return pool.current != nullptr && !pool.current->engines.empty();
+}
+
+unsigned rns32GpuStateDeviceCount()
+{
+    auto& pool = rns32GpuPool();
+    std::lock_guard<std::mutex> lock(pool.initMutex);
+    return pool.current ? pool.current->deviceCount : 0u;
+}
+
+std::size_t rns32GpuStateMaxSlots()
+{
+    auto& pool = rns32GpuPool();
+    std::lock_guard<std::mutex> lock(pool.initMutex);
+    return pool.current ? pool.current->maxSlots : 0u;
+}
+
 struct GpuMultiBitRam::Impl {
     std::size_t addressWidth = 0;
     std::size_t cells = 1;
     std::size_t dataWidth = 0;
     std::size_t wrenWidth = 1;
     std::size_t totalCells = 0;
-    bool useTutti = false;
+    GpuRamRefreshMode refreshMode = GpuRamRefreshMode::Tfhe;
+    std::shared_ptr<Rns32EngineSet> rns32Set;
     unsigned gpuCount = 1;
     int primaryGpu = 0;
     const RamNtt1024Tables* ntt = nullptr;
@@ -812,6 +952,8 @@ struct GpuMultiBitRam::Impl {
     uint32_t* d_value = nullptr;         // [W * 2048]
     uint32_t* d_read_tlwe = nullptr;     // [W * 1025]
     uint32_t* d_updated_tlwe = nullptr;  // [W * cells * 1025]
+    uint32_t* d_rns32_tlwe = nullptr;    // [maxSlots * 1025] (multi-chunk RNS32 on GPU 0)
+    uint32_t* d_rns32_trlwe = nullptr;   // [maxSlots * 2048] (multi-chunk RNS32 on GPU 0)
     L0::T* d_addr_lvl0 = nullptr;        // [max(1, A) * lvl0_stride]
     L0::T* d_read_lvl0 = nullptr;        // [W * lvl0_stride]
     L0::T* d_wren_lvl0 = nullptr;        // [W * lvl0_stride] (expanded per bit)
@@ -826,7 +968,7 @@ struct GpuMultiBitRam::Impl {
     L0::T* h_wren_lvl0 = nullptr;
     L0::T* h_wdata_lvl0 = nullptr;
 
-    // Secondary GPU scratch for multi-GPU TUTTI/TFHE refresh
+    // Secondary GPU scratch for multi-GPU RNS32/TUTTI/TFHE refresh
     struct PeerScratch {
         int gpu = 0;
         cudaStream_t stream = nullptr;
@@ -856,6 +998,8 @@ struct GpuMultiBitRam::Impl {
         if (d_value) cudaFree(d_value);
         if (d_read_tlwe) cudaFree(d_read_tlwe);
         if (d_updated_tlwe) cudaFree(d_updated_tlwe);
+        if (d_rns32_tlwe) cudaFree(d_rns32_tlwe);
+        if (d_rns32_trlwe) cudaFree(d_rns32_trlwe);
         if (d_addr_lvl0) cudaFree(d_addr_lvl0);
         if (d_read_lvl0) cudaFree(d_read_lvl0);
         if (d_wren_lvl0) cudaFree(d_wren_lvl0);
@@ -872,8 +1016,9 @@ struct GpuMultiBitRam::Impl {
 };
 
 GpuMultiBitRam::GpuMultiBitRam(std::size_t addressWidth, std::size_t dataWidth,
-                               std::size_t wrenWidth, bool useTutti,
-                               unsigned cudaDevices)
+                               std::size_t wrenWidth,
+                               GpuRamRefreshMode refreshMode,
+                               unsigned cudaDevices, std::size_t rns32MaxSlots)
     : impl_(std::make_unique<Impl>())
 {
     int available = 0;
@@ -883,7 +1028,21 @@ GpuMultiBitRam::GpuMultiBitRam(std::size_t addressWidth, std::size_t dataWidth,
 
     unsigned activeGpus =
         std::min<unsigned>(cudaDevices, static_cast<unsigned>(available));
-    if (useTutti) {
+    if (refreshMode == GpuRamRefreshMode::Rns32) {
+        auto& pool = rns32GpuPool();
+        std::lock_guard<std::mutex> lock(pool.initMutex);
+        if (!pool.current || pool.current->deviceCount == 0) {
+            throw std::runtime_error(
+                "GpuMultiBitRam with RNS32 refresh requires initialized RNS32 "
+                "GPU engines");
+        }
+        if (rns32MaxSlots > 0 && pool.current->maxSlots != rns32MaxSlots) {
+            throw std::runtime_error(
+                "GpuMultiBitRam RNS32 engine slot-count mismatch");
+        }
+        impl_->rns32Set = pool.current;
+        activeGpus = std::min(activeGpus, impl_->rns32Set->deviceCount);
+    } else if (refreshMode == GpuRamRefreshMode::Tutti) {
         const unsigned tuttiGpus = tuttiGpuStateDeviceCount();
         if (tuttiGpus == 0)
             throw std::runtime_error(
@@ -897,7 +1056,7 @@ GpuMultiBitRam::GpuMultiBitRam(std::size_t addressWidth, std::size_t dataWidth,
     impl_->dataWidth = dataWidth;
     impl_->wrenWidth = wrenWidth;
     impl_->totalCells = dataWidth * impl_->cells;
-    impl_->useTutti = useTutti;
+    impl_->refreshMode = refreshMode;
     impl_->gpuCount = activeGpus;
     impl_->primaryGpu = 0;
 
@@ -932,7 +1091,7 @@ GpuMultiBitRam::GpuMultiBitRam(std::size_t addressWidth, std::size_t dataWidth,
     CuSafeCall(cudaMalloc(&impl_->d_read_lvl0, W * kLvl0Stride * sizeof(L0::T)));
     CuSafeCall(cudaMalloc(&impl_->d_wren_lvl0, W * kLvl0Stride * sizeof(L0::T)));
     CuSafeCall(cudaMalloc(&impl_->d_wdata_lvl0, W * kLvl0Stride * sizeof(L0::T)));
-    if (!useTutti) {
+    if (refreshMode == GpuRamRefreshMode::Tfhe) {
         CuSafeCall(cudaMalloc(&impl_->d_tfhe_lvl0,
                               total * kLvl0Stride * sizeof(L0::T)));
     }
@@ -957,13 +1116,39 @@ GpuMultiBitRam::GpuMultiBitRam(std::size_t addressWidth, std::size_t dataWidth,
                              cudaHostAllocPortable));
 
     // Allocate peer scratch buffers on secondary GPUs when multi-GPU refresh applies.
-    const std::size_t peerBatchCap =
-        useTutti ? cufhe::CKKSTuttiBooleanGpuLL13::batch
-                 : ((total + activeGpus - 1) / activeGpus);
-    if (activeGpus > 1 && ((useTutti && total > cufhe::CKKSTuttiBooleanGpuLL13::batch) ||
-                           (!useTutti && total >= 512))) {
-        impl_->peers.reserve(activeGpus - 1);
-        for (unsigned g = 1; g < activeGpus; ++g) {
+    std::size_t peerBatchCap = 0;
+    unsigned peerGpusToAlloc = 0;
+    if (refreshMode == GpuRamRefreshMode::Rns32) {
+        const std::size_t kBatch = impl_->rns32Set->maxSlots;
+        const std::size_t numChunks = (total + kBatch - 1) / kBatch;
+        const unsigned usedGpus = static_cast<unsigned>(
+            std::min<std::size_t>(numChunks, activeGpus));
+        peerBatchCap = kBatch;
+        if (usedGpus > 1) peerGpusToAlloc = usedGpus - 1;
+        if (numChunks > usedGpus) {
+            CuSafeCall(cudaMalloc(&impl_->d_rns32_tlwe,
+                                  kBatch * kLvl1Stride * sizeof(uint32_t)));
+            CuSafeCall(cudaMalloc(&impl_->d_rns32_trlwe,
+                                  kBatch * kTrlweElems * sizeof(uint32_t)));
+            CuSafeCall(cudaMemsetAsync(impl_->d_rns32_tlwe, 0,
+                                       kBatch * kLvl1Stride * sizeof(uint32_t),
+                                       impl_->stream));
+        }
+    } else if (refreshMode == GpuRamRefreshMode::Tutti) {
+        constexpr std::size_t kBatch = cufhe::CKKSTuttiBooleanGpuLL13::batch;
+        const std::size_t numChunks = (total + kBatch - 1) / kBatch;
+        const unsigned usedGpus = static_cast<unsigned>(
+            std::min<std::size_t>(numChunks, activeGpus));
+        peerBatchCap = kBatch;
+        if (usedGpus > 1) peerGpusToAlloc = usedGpus - 1;
+    } else {
+        peerBatchCap = (total + activeGpus - 1) / activeGpus;
+        if (activeGpus > 1 && total >= 512) peerGpusToAlloc = activeGpus - 1;
+    }
+
+    if (peerGpusToAlloc > 0) {
+        impl_->peers.reserve(peerGpusToAlloc);
+        for (unsigned g = 1; g <= peerGpusToAlloc; ++g) {
             Impl::PeerScratch peer;
             peer.gpu = static_cast<int>(g);
             CuSafeCall(cudaSetDevice(peer.gpu));
@@ -973,11 +1158,60 @@ GpuMultiBitRam::GpuMultiBitRam(std::size_t addressWidth, std::size_t dataWidth,
                                   peerBatchCap * kLvl1Stride * sizeof(uint32_t)));
             CuSafeCall(cudaMalloc(&peer.d_trlwe,
                                   peerBatchCap * kTrlweElems * sizeof(uint32_t)));
-            if (!useTutti) {
+            if (refreshMode == GpuRamRefreshMode::Rns32) {
+                CuSafeCall(cudaMemsetAsync(
+                    peer.d_tlwe, 0,
+                    peerBatchCap * kLvl1Stride * sizeof(uint32_t),
+                    peer.stream));
+            }
+            if (refreshMode == GpuRamRefreshMode::Tfhe) {
                 CuSafeCall(cudaMalloc(&peer.d_lvl0,
                                       peerBatchCap * kLvl0Stride * sizeof(L0::T)));
             }
             impl_->peers.push_back(peer);
+        }
+        CuSafeCall(cudaSetDevice(impl_->primaryGpu));
+    }
+
+    // Pre-capture RNS32 CUDA Graphs sequentially across active GPUs before
+    // uploading initial cells so hot-path multi-GPU refreshes only replay graphs.
+    if (refreshMode == GpuRamRefreshMode::Rns32 &&
+        impl_->rns32Set->useCudaGraph) {
+        auto& set = *impl_->rns32Set;
+        const std::size_t kBatch = set.maxSlots;
+        const std::size_t numChunks = (total + kBatch - 1) / kBatch;
+        const std::size_t usedGpus =
+            std::min<std::size_t>(numChunks, impl_->peers.size() + 1);
+        const bool multiChunkPerGpu = (numChunks > usedGpus);
+
+        CuSafeCall(cudaSetDevice(impl_->primaryGpu));
+        CuSafeCall(cudaMemsetAsync(impl_->d_updated_tlwe, 0,
+                                   total * kLvl1Stride * sizeof(uint32_t),
+                                   impl_->stream));
+        {
+            std::lock_guard<std::mutex> devLock(*set.deviceMutexes[0]);
+            if (multiChunkPerGpu) {
+                runRns32RefreshLocked(set, 0, impl_->d_rns32_trlwe,
+                                      impl_->d_rns32_tlwe, kBatch,
+                                      impl_->stream);
+            } else {
+                const std::size_t cnt = std::min(kBatch, total);
+                runRns32RefreshLocked(set, 0, impl_->d_memory,
+                                      impl_->d_updated_tlwe, cnt,
+                                      impl_->stream);
+            }
+            CuSafeCall(cudaStreamSynchronize(impl_->stream));
+        }
+        for (std::size_t g = 1; g < usedGpus; ++g) {
+            auto& peer = impl_->peers[g - 1];
+            const std::size_t cnt =
+                multiChunkPerGpu ? kBatch
+                                 : std::min(kBatch, total - g * kBatch);
+            CuSafeCall(cudaSetDevice(peer.gpu));
+            std::lock_guard<std::mutex> devLock(*set.deviceMutexes[g]);
+            runRns32RefreshLocked(set, static_cast<unsigned>(g), peer.d_trlwe,
+                                  peer.d_tlwe, cnt, peer.stream);
+            CuSafeCall(cudaStreamSynchronize(peer.stream));
         }
         CuSafeCall(cudaSetDevice(impl_->primaryGpu));
     }
@@ -1219,7 +1453,104 @@ void GpuMultiBitRam::writeAndRefresh(const Wire* wren, const Wire* wdata,
     }
 
     // Phase 4: Refresh all `total` cells directly into `d_memory`
-    if (impl_->useTutti) {
+    if (impl_->refreshMode == GpuRamRefreshMode::Rns32) {
+        auto& set = *impl_->rns32Set;
+        const std::size_t kBatch = set.maxSlots;
+        const std::size_t numChunks = (total + kBatch - 1) / kBatch;
+        const std::size_t activeGpus =
+            std::min<std::size_t>(numChunks, impl_->peers.size() + 1);
+        const bool multiChunkPerGpu = (numChunks > activeGpus);
+
+        if (activeGpus <= 1) {
+            std::lock_guard<std::mutex> devLock(*set.deviceMutexes[0]);
+            if (!multiChunkPerGpu) {
+                runRns32RefreshLocked(set, 0, impl_->d_memory,
+                                      impl_->d_updated_tlwe, total, stream);
+            } else {
+                for (std::size_t off = 0; off < total; off += kBatch) {
+                    const std::size_t cnt = std::min(kBatch, total - off);
+                    CuSafeCall(cudaMemcpyAsync(
+                        impl_->d_rns32_tlwe,
+                        impl_->d_updated_tlwe + off * kLvl1Stride,
+                        cnt * kLvl1Stride * sizeof(uint32_t),
+                        cudaMemcpyDeviceToDevice, stream));
+                    runRns32RefreshLocked(set, 0, impl_->d_rns32_trlwe,
+                                          impl_->d_rns32_tlwe, kBatch, stream);
+                    CuSafeCall(cudaMemcpyAsync(
+                        impl_->d_memory + off * kTrlweElems,
+                        impl_->d_rns32_trlwe,
+                        cnt * kTrlweElems * sizeof(uint32_t),
+                        cudaMemcpyDeviceToDevice, stream));
+                }
+            }
+            CuSafeCall(cudaStreamSynchronize(stream));
+        } else {
+            // Parallelize RNS32 Discrete-CKKS chunks across multiple GPUs.
+            CuSafeCall(cudaEventRecord(impl_->readyForRefreshEvent, stream));
+            std::vector<std::thread> workers;
+            workers.reserve(activeGpus - 1);
+
+            for (std::size_t g = 1; g < activeGpus; ++g) {
+                workers.emplace_back([&, g]() {
+                    auto& peer = impl_->peers[g - 1];
+                    CuSafeCall(cudaSetDevice(peer.gpu));
+                    CuSafeCall(cudaStreamWaitEvent(
+                        peer.stream, impl_->readyForRefreshEvent, 0));
+                    std::lock_guard<std::mutex> devLock(*set.deviceMutexes[g]);
+                    for (std::size_t c = g; c < numChunks; c += activeGpus) {
+                        const std::size_t off = c * kBatch;
+                        const std::size_t cnt = std::min(kBatch, total - off);
+                        const std::size_t refreshCnt =
+                            multiChunkPerGpu ? kBatch : cnt;
+                        CuSafeCall(cudaMemcpyPeerAsync(
+                            peer.d_tlwe, peer.gpu,
+                            impl_->d_updated_tlwe + off * kLvl1Stride,
+                            impl_->primaryGpu,
+                            cnt * kLvl1Stride * sizeof(uint32_t), peer.stream));
+                        runRns32RefreshLocked(set, static_cast<unsigned>(g),
+                                              peer.d_trlwe, peer.d_tlwe,
+                                              refreshCnt, peer.stream);
+                        CuSafeCall(cudaMemcpyPeerAsync(
+                            impl_->d_memory + off * kTrlweElems,
+                            impl_->primaryGpu, peer.d_trlwe, peer.gpu,
+                            cnt * kTrlweElems * sizeof(uint32_t), peer.stream));
+                    }
+                    CuSafeCall(cudaStreamSynchronize(peer.stream));
+                });
+            }
+
+            // Primary GPU executes its chunks (in-place when 1 chunk/GPU).
+            {
+                CuSafeCall(cudaSetDevice(impl_->primaryGpu));
+                std::lock_guard<std::mutex> devLock(*set.deviceMutexes[0]);
+                if (!multiChunkPerGpu) {
+                    const std::size_t cnt = std::min(kBatch, total);
+                    runRns32RefreshLocked(set, 0, impl_->d_memory,
+                                          impl_->d_updated_tlwe, cnt, stream);
+                } else {
+                    for (std::size_t c = 0; c < numChunks; c += activeGpus) {
+                        const std::size_t off = c * kBatch;
+                        const std::size_t cnt = std::min(kBatch, total - off);
+                        CuSafeCall(cudaMemcpyAsync(
+                            impl_->d_rns32_tlwe,
+                            impl_->d_updated_tlwe + off * kLvl1Stride,
+                            cnt * kLvl1Stride * sizeof(uint32_t),
+                            cudaMemcpyDeviceToDevice, stream));
+                        runRns32RefreshLocked(set, 0, impl_->d_rns32_trlwe,
+                                              impl_->d_rns32_tlwe, kBatch,
+                                              stream);
+                        CuSafeCall(cudaMemcpyAsync(
+                            impl_->d_memory + off * kTrlweElems,
+                            impl_->d_rns32_trlwe,
+                            cnt * kTrlweElems * sizeof(uint32_t),
+                            cudaMemcpyDeviceToDevice, stream));
+                    }
+                }
+                CuSafeCall(cudaStreamSynchronize(stream));
+            }
+            for (auto& w : workers) w.join();
+        }
+    } else if (impl_->refreshMode == GpuRamRefreshMode::Tutti) {
         auto& pool = tuttiGpuPool();
         constexpr std::size_t kBatch = cufhe::CKKSTuttiBooleanGpuLL13::batch;
         const std::size_t numChunks = (total + kBatch - 1) / kBatch;

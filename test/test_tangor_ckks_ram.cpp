@@ -1,9 +1,11 @@
 // Standalone verification and A100 benchmark for Tangor's CKKS-based
-// multi-bit homomorphic RAM (Tangor::CkksHomomorphicRam + TUTTI key I/O).
+// multi-bit homomorphic RAM (Tangor::CkksHomomorphicRam + RNS32 & TUTTI).
 //
 // Usage:
 //   test_tangor_ckks_ram [num_gpus: 1|2] [include_cpu: 0|1]
 #include "tangor_ckks_ram.hpp"
+
+#include <cereal/archives/portable_binary.hpp>
 
 #ifdef USE_CUFHEPP
 #include <cuda_runtime.h>
@@ -17,6 +19,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <memory>
@@ -61,7 +64,9 @@ bool decCell(const TFHEpp::TRLWE<L1>& cell, const TFHEpp::SecretKey& sk)
 int runCase(const std::string& label, std::size_t addrBits,
             std::size_t dataWidth, std::size_t wrenWidth,
             Tangor::CkksRamBackend backend, unsigned cudaDevices,
-            const TFHEpp::SecretKey& sk, const TFHEpp::EvalKey& ek)
+            const TFHEpp::SecretKey& sk, const TFHEpp::EvalKey& ek,
+            Tangor::CkksRamBackend expectedBackend =
+                Tangor::CkksRamBackend::Auto)
 {
     const std::size_t cells = std::size_t{1} << addrBits;
     const std::size_t totalCells = dataWidth * cells;
@@ -99,6 +104,13 @@ int runCase(const std::string& label, std::size_t addrBits,
 
     Tangor::CkksHomomorphicRam ram(addrBits, dataWidth, wrenWidth, backend,
                                    cudaDevices);
+    if (expectedBackend != Tangor::CkksRamBackend::Auto &&
+        ram.activeBackend() != expectedBackend) {
+        std::cerr << "FAIL [" << label << "]: expected backend "
+                  << Tangor::ckksRamBackendName(expectedBackend) << ", got "
+                  << Tangor::ckksRamBackendName(ram.activeBackend()) << "\n";
+        return 1;
+    }
     ram.uploadAll(initMem.data());
 
     std::vector<TFHEpp::TRLWE<L1>> checkMem(totalCells);
@@ -268,29 +280,67 @@ int main(int argc, char** argv)
 
 #ifdef USE_CUFHEPP
     if (numGpus > 0) {
+        // Test RNS32 secret key file loading + Auto backend selection
+        const std::string skFile =
+            (std::filesystem::temp_directory_path() / "tangor_test_rns32.sk")
+                .string();
+        {
+            std::ofstream ofs(skFile, std::ios::binary | std::ios::trunc);
+            cereal::PortableBinaryOutputArchive ar(ofs);
+            ar(*sk);
+        }
+        t0 = Clock::now();
+        if (!Tangor::initializeCkksRamRns32KeyFromFile(skFile, numGpus)) {
+            std::cerr << "FAIL: initializeCkksRamRns32KeyFromFile returned false\n";
+            std::filesystem::remove(skFile);
+            return 1;
+        }
+        std::filesystem::remove(skFile);
+        std::cout << "RNS32 key registered from file: " << since(t0) << " s\n\n";
+
         // Edge cases (A=0, A=1)
+        rc |= runCase("GPU-RNS32 edge A=0", 0, 4, 1,
+                      Tangor::CkksRamBackend::GpuRns32, numGpus, *sk, *ek);
+        rc |= runCase("GPU-RNS32 edge A=1", 1, 4, 2,
+                      Tangor::CkksRamBackend::GpuRns32, numGpus, *sk, *ek);
         rc |= runCase("GPU-TUTTI edge A=0", 0, 4, 1,
                       Tangor::CkksRamBackend::GpuTutti, numGpus, *sk, *ek);
         rc |= runCase("GPU-TUTTI edge A=1", 1, 4, 2,
                       Tangor::CkksRamBackend::GpuTutti, numGpus, *sk, *ek);
 
-        // Smoke RAM (256 x 8 = 2048 cells -> 1 TUTTI batch)
+        // Smoke RAM (256 x 8 = 2048 cells)
+        rc |= runCase("GPU-RNS32 256x8 (Auto)", 8, 8, 1,
+                      Tangor::CkksRamBackend::Auto, numGpus, *sk, *ek,
+                      Tangor::CkksRamBackend::GpuRns32);
         rc |= runCase("GPU-TUTTI 256x8", 8, 8, 1,
                       Tangor::CkksRamBackend::GpuTutti, numGpus, *sk, *ek);
         rc |= runCase("GPU-TFHE  256x8", 8, 8, 1,
                       Tangor::CkksRamBackend::GpuTfhe, numGpus, *sk, *ek);
 
-        // Alexandrite / Chrysoberyl RAM (256 x 32, 4 byte-enable lanes = 8192 cells -> 2 TUTTI batches)
+        // Alexandrite / Chrysoberyl RAM (256 x 32, 4 byte-enable lanes = 8192 cells)
+        rc |= runCase("GPU-RNS32 256x32 (Alexandrite)", 8, 32, 4,
+                      Tangor::CkksRamBackend::GpuRns32, numGpus, *sk, *ek);
         rc |= runCase("GPU-TUTTI 256x32 (Alexandrite)", 8, 32, 4,
                       Tangor::CkksRamBackend::GpuTutti, numGpus, *sk, *ek);
         rc |= runCase("GPU-TFHE  256x32 (Alexandrite)", 8, 32, 4,
                       Tangor::CkksRamBackend::GpuTfhe, numGpus, *sk, *ek);
 
-        // CAHP-Ruby / CAHP-Pearl RAM (512 x 16, 1 wren = 8192 cells -> 2 TUTTI batches)
+        // CAHP-Ruby / CAHP-Pearl RAM (512 x 16, 1 wren = 8192 cells)
+        rc |= runCase("GPU-RNS32 512x16 (CAHP-Ruby)", 9, 16, 1,
+                      Tangor::CkksRamBackend::GpuRns32, numGpus, *sk, *ek);
         rc |= runCase("GPU-TUTTI 512x16 (CAHP-Ruby)", 9, 16, 1,
                       Tangor::CkksRamBackend::GpuTutti, numGpus, *sk, *ek);
         rc |= runCase("GPU-TFHE  512x16 (CAHP-Ruby)", 9, 16, 1,
                       Tangor::CkksRamBackend::GpuTfhe, numGpus, *sk, *ek);
+
+        // Large 16,384-cell RAM (512 x 32, 4 wren lanes -> 1 RNS32 pass on 1 GPU or 2x8192 on 2 GPUs)
+        rc |= runCase("GPU-RNS32 512x32 (16384 cells)", 9, 32, 4,
+                      Tangor::CkksRamBackend::GpuRns32, numGpus, *sk, *ek);
+
+        // Multi-chunk + partial-tail RNS32 test (256 x 12 = 3072 cells with explicit 1024-slot batch)
+        Tangor::initializeCkksRamRns32Key(*sk, numGpus, /*maxSlots=*/1024);
+        rc |= runCase("GPU-RNS32 256x12 (multi-chunk 1024)", 8, 12, 3,
+                      Tangor::CkksRamBackend::GpuRns32, numGpus, *sk, *ek);
     }
 #endif
 
